@@ -1,0 +1,53 @@
+﻿# LisKo combined repository
+
+# Unrelated folders and archives
+/flutter_app/
+/signature_check/
+/.idea/
+/flutter_app.7z
+
+# Git and editor files
+**/.git/
+**/.idea/
+**/*.iml
+
+# Flutter / Dart generated files
+**/.dart_tool/
+**/.flutter-plugins-dependencies
+**/.pub-cache/
+**/.pub/
+**/build/
+**/coverage/
+**/.packages
+**/ephemeral/
+
+# Node / Firebase Functions generated files
+**/node_modules/
+**/functions/lib/
+
+# Environment and local secrets
+**/.env
+**/.env.*
+**/.secret.local
+**/key.properties
+**/*.jks
+**/*.keystore
+**/*.p12
+**/*.pem
+**/service-account*.json
+**/serviceAccountKey*.json
+
+# Local logs and temporary files
+*.log
+*.tmp
+lisko_*_test.txt
+lisko_*_diag.txt
+lisko_*_log.txt
+lisko_debug_log.txt
+
+# Local diagnostic and internal review reports
+/student_app/release_build_log.txt
+/student_app/student_release_logcat.txt
+/student_app/firestore_field_usage.txt
+/student_app/firestore_rules_final_review.txt
+/student_app/firestore_rules_review.txt

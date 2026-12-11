@@ -1,0 +1,626 @@
+rules_version = '2';
+
+// ==============================================================================
+// LisKo Mobile Safety Application - Cloud Firestore Security Rules (Spark Mode)
+// Phase 5.3L-3 — Direct-Write QR-Only Parent-Student Account Linking Specifications
+// ==============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Helper functions
+    // -------------------------------------------------------------------------
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isActiveParentOf(studentUid) {
+      return isAuthenticated()
+             && exists(/databases/$(database)/documents/students/$(studentUid))
+             && (request.auth.uid in get(/databases/$(database)/documents/students/$(studentUid)).data.get('activeParentUids', []));
+    }
+
+    // Returns true when v is a non-empty string no longer than maxLen.
+    function isNonEmptyString(v, maxLen) {
+      return v is string && v.size() > 0 && v.size() <= maxLen;
+    }
+
+    // Returns true when v is a finite number within [lo, hi].
+    function isNumericInRange(v, lo, hi) {
+      return v is number && v >= lo && v <= hi;
+    }
+
+    // -------------------------------------------------------------------------
+    // `students/{studentUid}`
+    // -------------------------------------------------------------------------
+    match /students/{studentUid} {
+      allow get: if isOwner(studentUid) || isActiveParentOf(studentUid);
+      allow list, delete: if false;
+
+      allow create: if isOwner(studentUid)
+                    && request.resource.data.studentUid == studentUid
+                    && request.resource.data.keys().hasOnly([
+                      'studentUid', 'fullName', 'campus',
+                      'activeParentUids', 'activeEmergencyCaseIds',
+                      'createdAt', 'updatedAt'
+                    ])
+                    && request.resource.data.studentUid is string
+                    && request.resource.data.fullName is string
+                    && request.resource.data.fullName.size() >= 2
+                    && request.resource.data.fullName.size() <= 80
+                    && request.resource.data.campus is string
+                    && request.resource.data.campus.size() >= 1
+                    && request.resource.data.campus.size() <= 120
+                    && (!('activeParentUids' in request.resource.data)
+                        || request.resource.data.activeParentUids.size() == 0)
+                    && (!('activeEmergencyCaseIds' in request.resource.data)
+                        || request.resource.data.activeEmergencyCaseIds.size() == 0);
+
+      allow update: if (
+                      // 1. Student updates own profile fields — cannot touch protected arrays.
+                      isOwner(studentUid)
+                      && request.resource.data.studentUid == studentUid
+                      && request.resource.data.keys().hasOnly([
+                        'studentUid', 'fullName', 'campus',
+                        'activeParentUids', 'activeEmergencyCaseIds',
+                        'createdAt', 'updatedAt'
+                      ])
+                      && request.resource.data.get('activeParentUids', []) == resource.data.get('activeParentUids', [])
+                      && request.resource.data.get('activeEmergencyCaseIds', []) == resource.data.get('activeEmergencyCaseIds', [])
+                      && (!('fullName' in request.resource.data.diff(resource.data).affectedKeys())
+                          || (request.resource.data.fullName is string
+                              && request.resource.data.fullName.size() >= 2
+                              && request.resource.data.fullName.size() <= 80))
+                      && (!('campus' in request.resource.data.diff(resource.data).affectedKeys())
+                          || (request.resource.data.campus is string
+                              && request.resource.data.campus.size() >= 1
+                              && request.resource.data.campus.size() <= 120))
+                      && request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null)
+                      && (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                          || request.resource.data.updatedAt is timestamp)
+                    ) || (
+                      // 2. Student atomically appends 1 emergency case lock ID.
+                      // SECURITY FIX: Explicitly reject duplicate case IDs.
+                      isOwner(studentUid)
+                      && request.resource.data.studentUid == studentUid
+                      && request.resource.data.get('activeParentUids', []) == resource.data.get('activeParentUids', [])
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeEmergencyCaseIds', 'updatedAt'])
+                      && request.resource.data.activeEmergencyCaseIds.hasAll(resource.data.get('activeEmergencyCaseIds', []))
+                      && request.resource.data.activeEmergencyCaseIds.size() == resource.data.get('activeEmergencyCaseIds', []).size() + 1
+                      && !(request.resource.data.activeEmergencyCaseIds[request.resource.data.activeEmergencyCaseIds.size() - 1] in resource.data.get('activeEmergencyCaseIds', []))
+                      && getAfter(/databases/$(database)/documents/emergency_cases/$(request.resource.data.activeEmergencyCaseIds[request.resource.data.activeEmergencyCaseIds.size() - 1])).data.studentUid == studentUid
+                      && getAfter(/databases/$(database)/documents/emergency_cases/$(request.resource.data.activeEmergencyCaseIds[request.resource.data.activeEmergencyCaseIds.size() - 1])).data.status == 'new'
+                      && getAfter(/databases/$(database)/documents/emergency_events/$(request.resource.data.activeEmergencyCaseIds[request.resource.data.activeEmergencyCaseIds.size() - 1])).data.userId == studentUid
+                    ) || (
+                      // 3. Linked Parent atomically removes exactly 1 emergency case lock ID.
+                      isActiveParentOf(studentUid)
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeEmergencyCaseIds', 'updatedAt'])
+                      && resource.data.get('activeEmergencyCaseIds', []).hasAll(request.resource.data.activeEmergencyCaseIds)
+                      && resource.data.get('activeEmergencyCaseIds', []).size() == request.resource.data.activeEmergencyCaseIds.size() + 1
+                      && (
+                        (resource.data.activeEmergencyCaseIds.size() == 1
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 2
+                          && !(resource.data.activeEmergencyCaseIds[0] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 2
+                          && !(resource.data.activeEmergencyCaseIds[1] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 3
+                          && !(resource.data.activeEmergencyCaseIds[2] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 4
+                          && !(resource.data.activeEmergencyCaseIds[3] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 5
+                          && !(resource.data.activeEmergencyCaseIds[4] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 6
+                          && !(resource.data.activeEmergencyCaseIds[5] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 7
+                          && !(resource.data.activeEmergencyCaseIds[6] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 8
+                          && !(resource.data.activeEmergencyCaseIds[7] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 9
+                          && !(resource.data.activeEmergencyCaseIds[8] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.status == 'resolved')
+                        || (resource.data.activeEmergencyCaseIds.size() >= 10
+                          && !(resource.data.activeEmergencyCaseIds[9] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.status == 'resolved')
+                      )
+                    ) || (
+                      // 4. Student approves an incoming QR Parent link request.
+                      // Positional array integrity proof:
+                      //   Every element of OLD array is preserved at the same index position.
+                      //   Exactly one new parent UID is appended at the end.
+                      //   Duplicate parent UID append is explicitly rejected.
+                      //   Max 5 active parents enforced.
+                      //   activeEmergencyCaseIds is unchanged.
+                      //   Mandatory atomic WriteBatch: account_links/link_{studentUid}_{parentUid}
+                      //   must simultaneously transition to status 'active' in the same commit.
+                      isOwner(studentUid)
+                      && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['activeParentUids', 'updatedAt'])
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.get('activeEmergencyCaseIds', []) == resource.data.get('activeEmergencyCaseIds', [])
+                      && request.resource.data.activeParentUids.size() == resource.data.get('activeParentUids', []).size() + 1
+                      && request.resource.data.activeParentUids.size() <= 5
+                      && !(request.resource.data.activeParentUids[request.resource.data.activeParentUids.size() - 1] in resource.data.get('activeParentUids', []))
+                      && (resource.data.get('activeParentUids', []).size() == 0
+                          || (resource.data.activeParentUids[0] == request.resource.data.activeParentUids[0]
+                              && (resource.data.activeParentUids.size() < 2
+                                  || resource.data.activeParentUids[1] == request.resource.data.activeParentUids[1])
+                              && (resource.data.activeParentUids.size() < 3
+                                  || resource.data.activeParentUids[2] == request.resource.data.activeParentUids[2])
+                              && (resource.data.activeParentUids.size() < 4
+                                  || resource.data.activeParentUids[3] == request.resource.data.activeParentUids[3])
+                             )
+                         )
+                      && getAfter(/databases/$(database)/documents/account_links/$(
+                           'link_' + studentUid + '_' + request.resource.data.activeParentUids[
+                             request.resource.data.activeParentUids.size() - 1
+                           ]
+                         )).data.status == 'active'
+                      && getAfter(/databases/$(database)/documents/account_links/$(
+                           'link_' + studentUid + '_' + request.resource.data.activeParentUids[
+                             request.resource.data.activeParentUids.size() - 1
+                           ]
+                         )).data.studentUid == studentUid
+                      && getAfter(/databases/$(database)/documents/account_links/$(
+                           'link_' + studentUid + '_' + request.resource.data.activeParentUids[
+                             request.resource.data.activeParentUids.size() - 1
+                           ]
+                         )).data.parentUid
+                         == request.resource.data.activeParentUids[
+                              request.resource.data.activeParentUids.size() - 1
+                            ]
+                    );
+    }
+
+    // -------------------------------------------------------------------------
+    // `parents/{parentUid}`
+    // -------------------------------------------------------------------------
+    match /parents/{parentUid} {
+      allow get: if isOwner(parentUid);
+
+      allow create: if isOwner(parentUid)
+                    && request.resource.data.parentUid == parentUid
+                    && request.resource.data.keys().hasOnly([
+                      'parentUid', 'fullName', 'relationship', 'createdAt', 'updatedAt'
+                    ])
+                    && request.resource.data.parentUid is string
+                    && request.resource.data.fullName is string
+                    && request.resource.data.fullName.size() >= 2
+                    && request.resource.data.fullName.size() <= 80
+                    && (
+                      !('relationship' in request.resource.data)
+                      || request.resource.data.relationship == null
+                      || request.resource.data.relationship in ['Parent', 'Guardian']
+                    );
+
+      allow update: if isOwner(parentUid)
+                    && request.resource.data.parentUid == parentUid
+                    && request.resource.data.keys().hasOnly([
+                      'parentUid', 'fullName', 'relationship', 'createdAt', 'updatedAt'
+                    ])
+                    && request.resource.data.parentUid is string
+                    && request.resource.data.fullName is string
+                    && request.resource.data.fullName.size() >= 2
+                    && request.resource.data.fullName.size() <= 80
+                    && (
+                      !('relationship' in request.resource.data)
+                      || request.resource.data.relationship == null
+                      || request.resource.data.relationship in ['Parent', 'Guardian']
+                    )
+                    && (
+                      resource.data.get('createdAt', null) == null
+                      || request.resource.data.get('createdAt', null) == resource.data.get('createdAt', null)
+                    );
+
+      allow list, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // `account_links/{pairId}`
+    //
+    // Phase 5.3L-3 — Spark QR direct-write linking.
+    // pairId format: link_{studentUid}_{parentUid}
+    // -------------------------------------------------------------------------
+    match /account_links/{pairId} {
+      // Parent may check its own deterministic pair ID,
+      // even before the request document exists.
+      allow get: if isAuthenticated()
+        && (
+          (
+            !exists(/databases/$(database)/documents/account_links/$(pairId))
+            && pairId.matches('link_.*_' + request.auth.uid)
+          )
+          || resource.data.studentUid == request.auth.uid
+          || resource.data.parentUid == request.auth.uid
+        );
+
+      // Listing remains restricted to records owned by the caller.
+      allow list: if isAuthenticated()
+        && (
+          resource.data.studentUid == request.auth.uid
+          || resource.data.parentUid == request.auth.uid
+        );
+
+      // ── CREATE: Parent creates a pending QR link request ──────────────────
+      allow create: if isAuthenticated()
+        && request.resource.data.parentUid == request.auth.uid
+        && request.resource.data.studentUid is string
+        && request.resource.data.studentUid.size() > 0
+        && request.resource.data.parentUid is string
+        && request.resource.data.parentUid.size() > 0
+        && request.resource.data.studentUid != request.resource.data.parentUid
+        && request.resource.data.pairId == pairId
+        && pairId == 'link_' + request.resource.data.studentUid + '_' + request.resource.data.parentUid
+        && exists(/databases/$(database)/documents/students/$(request.resource.data.studentUid))
+        && get(/databases/$(database)/documents/students/$(request.resource.data.studentUid)).data.get('activeParentUids', []).size() < 5
+        && !(request.resource.data.parentUid in get(/databases/$(database)/documents/students/$(request.resource.data.studentUid)).data.get('activeParentUids', []))
+        && request.resource.data.status == 'pending'
+        && request.resource.data.attemptId is string
+        && request.resource.data.attemptId.size() == 32
+        && request.resource.data.requestedAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(24, 'h')
+        && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == null)
+        && (!('rejectedAt' in request.resource.data) || request.resource.data.rejectedAt == null)
+        && (!('unlinkedAt' in request.resource.data) || request.resource.data.unlinkedAt == null)
+        && (!('unlinkedByUid' in request.resource.data) || request.resource.data.unlinkedByUid == null)
+        && (!('parentFullName' in request.resource.data)
+            || request.resource.data.parentFullName == null
+            || (request.resource.data.parentFullName is string
+                && request.resource.data.parentFullName.size() <= 80))
+        && (!('parentRelationship' in request.resource.data)
+            || request.resource.data.parentRelationship == null
+            || request.resource.data.parentRelationship in ['Parent', 'Guardian'])
+        && (!('studentFullName' in request.resource.data)
+            || request.resource.data.studentFullName == null
+            || (request.resource.data.studentFullName is string
+                && request.resource.data.studentFullName.size() <= 80))
+        && request.resource.data.keys().hasOnly([
+             'pairId', 'studentUid', 'parentUid', 'status', 'attemptId',
+             'requestedAt', 'expiresAt', 'updatedAt',
+             'parentFullName', 'parentRelationship', 'studentFullName',
+             'approvedAt', 'rejectedAt', 'unlinkedAt', 'unlinkedByUid'
+           ]);
+
+      // ── UPDATE: Student approves / rejects or Parent retries ──────────────
+      allow update: if (
+                      // 1. Student Approves Request (Atomic WriteBatch)
+                      isAuthenticated()
+                      && resource.data.studentUid == request.auth.uid
+                      && request.resource.data.pairId == resource.data.pairId
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.parentUid == resource.data.parentUid
+                      && request.resource.data.attemptId == resource.data.attemptId
+                      && request.resource.data.expiresAt == resource.data.expiresAt
+                      && request.resource.data.requestedAt == resource.data.requestedAt
+                      && resource.data.status == 'pending'
+                      && request.resource.data.status == 'active'
+                      && resource.data.expiresAt > request.time
+                      && request.resource.data.approvedAt == request.time
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['status', 'approvedAt', 'updatedAt'])
+                      && request.resource.data.get('rejectedAt', null) == resource.data.get('rejectedAt', null)
+                      && request.resource.data.get('unlinkedAt', null) == resource.data.get('unlinkedAt', null)
+                      && getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid))
+                         .data.activeParentUids.hasAll([resource.data.parentUid])
+                      && getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid))
+                         .data.activeParentUids.size() <= 5
+                    ) || (
+                      // 2. Student Rejects Request
+                      isAuthenticated()
+                      && resource.data.studentUid == request.auth.uid
+                      && request.resource.data.pairId == resource.data.pairId
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.parentUid == resource.data.parentUid
+                      && request.resource.data.attemptId == resource.data.attemptId
+                      && request.resource.data.expiresAt == resource.data.expiresAt
+                      && request.resource.data.requestedAt == resource.data.requestedAt
+                      && resource.data.status == 'pending'
+                      && request.resource.data.status == 'rejected'
+                      && request.resource.data.rejectedAt == request.time
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['status', 'rejectedAt', 'updatedAt'])
+                      && request.resource.data.get('approvedAt', null) == resource.data.get('approvedAt', null)
+                      && request.resource.data.get('unlinkedAt', null) == resource.data.get('unlinkedAt', null)
+                    ) || (
+                      // 3. Parent Retry after rejected or expired
+                      isAuthenticated()
+                      && resource.data.parentUid == request.auth.uid
+                      && (resource.data.status == 'rejected'
+                          || (resource.data.status == 'pending'
+                              && resource.data.expiresAt <= request.time))
+                      && request.resource.data.pairId == resource.data.pairId
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.parentUid == resource.data.parentUid
+                      && request.resource.data.attemptId is string
+                      && request.resource.data.attemptId.size() == 32
+                      && request.resource.data.attemptId != resource.data.attemptId
+                      && request.resource.data.status == 'pending'
+                      && request.resource.data.requestedAt == request.time
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.expiresAt is timestamp
+                      && request.resource.data.expiresAt > request.time
+                      && request.resource.data.expiresAt <= request.time + duration.value(24, 'h')
+                      && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == null)
+                      && request.resource.data.get('rejectedAt', null) == resource.data.get('rejectedAt', null)
+                      && (!('unlinkedAt' in request.resource.data) || request.resource.data.unlinkedAt == null)
+                      && request.resource.data.keys().hasOnly([
+                           'pairId', 'studentUid', 'parentUid', 'status', 'attemptId',
+                           'requestedAt', 'expiresAt', 'updatedAt',
+                           'parentFullName', 'parentRelationship', 'studentFullName',
+                           'approvedAt', 'rejectedAt', 'unlinkedAt', 'unlinkedByUid'
+                         ])
+                    );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // `trips/{tripId}`
+    // -------------------------------------------------------------------------
+    match /trips/{tripId} {
+      allow read: if isOwner(resource.data.userId)
+                  || isActiveParentOf(resource.data.userId);
+
+      allow create: if isAuthenticated()
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.keys().hasAll([
+                      'userId', 'installationId', 'destination',
+                      'estimatedTravelMinutes', 'startedAt', 'status'
+                    ])
+                    && request.resource.data.keys().hasOnly([
+                      'id', 'userId', 'installationId', 'destination',
+                      'estimatedTravelMinutes', 'startedAt', 'expectedArrivalAt',
+                      'completedAt', 'arrivedAt', 'status', 'wasExtended',
+                      'createdAt', 'updatedAt', 'startLocationLat', 'startLocationLng'
+                    ])
+                    && isNonEmptyString(request.resource.data.installationId, 128)
+                    && isNonEmptyString(request.resource.data.destination, 200)
+                    && request.resource.data.estimatedTravelMinutes is int
+                    && request.resource.data.estimatedTravelMinutes > 0
+                    && request.resource.data.startedAt is timestamp
+                    && request.resource.data.status in [
+                      'active', 'timeout_warning', 'arrived', 'expired', 'Trip Extended', 'cancelled'
+                    ]
+                    && (!('expectedArrivalAt' in request.resource.data)
+                        || request.resource.data.expectedArrivalAt is timestamp)
+                    && (!('completedAt' in request.resource.data)
+                        || request.resource.data.completedAt is timestamp)
+                    && (!('arrivedAt' in request.resource.data)
+                        || request.resource.data.arrivedAt is timestamp)
+                    && (!('createdAt' in request.resource.data)
+                        || request.resource.data.createdAt is timestamp)
+                    && (!('updatedAt' in request.resource.data)
+                        || request.resource.data.updatedAt is timestamp)
+                    && (!('wasExtended' in request.resource.data)
+                        || request.resource.data.wasExtended is bool)
+                    && (!('id' in request.resource.data)
+                        || isNonEmptyString(request.resource.data.id, 128))
+                    && (!('startLocationLat' in request.resource.data)
+                        || isNumericInRange(request.resource.data.startLocationLat, -90.0, 90.0))
+                    && (!('startLocationLng' in request.resource.data)
+                        || isNumericInRange(request.resource.data.startLocationLng, -180.0, 180.0));
+
+      allow update: if isOwner(resource.data.userId)
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.installationId == resource.data.installationId
+                    && request.resource.data.destination == resource.data.destination
+                    && request.resource.data.startedAt == resource.data.startedAt
+                    && request.resource.data.status in [
+                      'active', 'timeout_warning', 'arrived', 'expired', 'Trip Extended', 'cancelled'
+                    ]
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'estimatedTravelMinutes', 'expectedArrivalAt', 'completedAt',
+                      'arrivedAt', 'status', 'wasExtended', 'updatedAt',
+                      'startLocationLat', 'startLocationLng'
+                    ])
+                    && (!('estimatedTravelMinutes' in request.resource.data.diff(resource.data).affectedKeys())
+                        || (request.resource.data.estimatedTravelMinutes is int
+                            && request.resource.data.estimatedTravelMinutes > 0))
+                    && (!('expectedArrivalAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || request.resource.data.expectedArrivalAt is timestamp)
+                    && (!('completedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || request.resource.data.completedAt is timestamp)
+                    && (!('arrivedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || request.resource.data.arrivedAt is timestamp)
+                    && (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                        || request.resource.data.updatedAt is timestamp)
+                    && (!('wasExtended' in request.resource.data.diff(resource.data).affectedKeys())
+                        || request.resource.data.wasExtended is bool)
+                    && (!('startLocationLat' in request.resource.data.diff(resource.data).affectedKeys())
+                        || isNumericInRange(request.resource.data.startLocationLat, -90.0, 90.0))
+                    && (!('startLocationLng' in request.resource.data.diff(resource.data).affectedKeys())
+                        || isNumericInRange(request.resource.data.startLocationLng, -180.0, 180.0));
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // `emergency_events/{eventId}`
+    // -------------------------------------------------------------------------
+    match /emergency_events/{eventId} {
+      allow read: if isOwner(resource.data.userId)
+                  || isActiveParentOf(resource.data.userId);
+
+      allow create: if isAuthenticated()
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.keys().hasOnly([
+                      'userId', 'tripId', 'emergencyType', 'triggeredAt',
+                      'status', 'latitude', 'longitude'
+                    ])
+                    && request.resource.data.userId is string
+                    && request.resource.data.tripId is string
+                    && request.resource.data.emergencyType in ['SOS', 'TIMEOUT_ESCALATION']
+                    && request.resource.data.triggeredAt is timestamp
+                    && request.resource.data.status == 'active'
+                    && (!('latitude' in request.resource.data)
+                        || isNumericInRange(request.resource.data.latitude, -90.0, 90.0))
+                    && (!('longitude' in request.resource.data)
+                        || isNumericInRange(request.resource.data.longitude, -180.0, 180.0))
+                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.studentUid == request.auth.uid
+                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.eventId == eventId
+                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.status == 'new'
+                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.tripId == request.resource.data.tripId
+                    && getAfter(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.hasAll([eventId]);
+
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // `emergency_cases/{caseId}`
+    // -------------------------------------------------------------------------
+    match /emergency_cases/{caseId} {
+      allow read: if isOwner(resource.data.studentUid)
+                  || isActiveParentOf(resource.data.studentUid);
+
+      allow create: if isAuthenticated()
+                    && request.resource.data.studentUid == request.auth.uid
+                    && request.resource.data.eventId == caseId
+                    && request.resource.data.status == 'new'
+                    && request.resource.data.keys().hasOnly([
+                      'eventId', 'studentUid', 'tripId', 'emergencyType',
+                      'triggeredAt', 'status', 'createdAt', 'updatedAt',
+                      'latitude', 'longitude'
+                    ])
+                    && request.resource.data.eventId is string
+                    && request.resource.data.studentUid is string
+                    && request.resource.data.tripId is string
+                    && request.resource.data.emergencyType in ['SOS', 'TIMEOUT_ESCALATION']
+                    && request.resource.data.triggeredAt is timestamp
+                    && request.resource.data.createdAt is timestamp
+                    && request.resource.data.updatedAt is timestamp
+                    && (!('latitude' in request.resource.data)
+                        || isNumericInRange(request.resource.data.latitude, -90.0, 90.0))
+                    && (!('longitude' in request.resource.data)
+                        || isNumericInRange(request.resource.data.longitude, -180.0, 180.0))
+                    && getAfter(/databases/$(database)/documents/emergency_events/$(caseId)).data.userId == request.auth.uid
+                    && getAfter(/databases/$(database)/documents/emergency_events/$(caseId)).data.emergencyType == request.resource.data.emergencyType
+                    && getAfter(/databases/$(database)/documents/emergency_events/$(caseId)).data.tripId == request.resource.data.tripId
+                    && getAfter(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.hasAll([caseId]);
+
+      allow update: if isActiveParentOf(resource.data.studentUid)
+                    && request.resource.data.studentUid == resource.data.studentUid
+                    && request.resource.data.eventId == resource.data.eventId
+                    && (
+                      // seen: new → seen
+                      (resource.data.status == 'new'
+                        && request.resource.data.status == 'seen'
+                        && request.resource.data.seenByParentUid == request.auth.uid
+                        && request.resource.data.seenAt is timestamp
+                        && request.resource.data.updatedAt is timestamp
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'seenAt', 'seenByParentUid', 'updatedAt']))
+                      ||
+                      // acknowledged: seen → acknowledged
+                      (resource.data.status == 'seen'
+                        && request.resource.data.status == 'acknowledged'
+                        && request.resource.data.acknowledgedByParentUid == request.auth.uid
+                        && request.resource.data.acknowledgedAt is timestamp
+                        && request.resource.data.updatedAt is timestamp
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'acknowledgedAt', 'acknowledgedByParentUid', 'updatedAt']))
+                      ||
+                      // resolved: new/seen/acknowledged → resolved
+                      (resource.data.status in ['new', 'seen', 'acknowledged']
+                        && request.resource.data.status == 'resolved'
+                        && request.resource.data.resolvedByParentUid == request.auth.uid
+                        && request.resource.data.resolvedAt is timestamp
+                        && request.resource.data.updatedAt is timestamp
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedByParentUid', 'updatedAt'])
+                        && !(caseId in getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeEmergencyCaseIds', [])))
+                    );
+
+      allow delete: if false;
+
+      match /responses/{responseId} {
+        allow read: if isOwner(get(/databases/$(database)/documents/emergency_cases/$(caseId)).data.studentUid)
+                    || isActiveParentOf(get(/databases/$(database)/documents/emergency_cases/$(caseId)).data.studentUid);
+        allow create: if isActiveParentOf(get(/databases/$(database)/documents/emergency_cases/$(caseId)).data.studentUid)
+                      && request.resource.data.parentUid == request.auth.uid
+                      && request.resource.data.caseId == caseId
+                      && request.resource.data.keys().hasAll(['caseId', 'parentUid', 'body', 'messageType', 'createdAt'])
+                      && request.resource.data.keys().hasOnly(['caseId', 'parentUid', 'body', 'messageType', 'presetKey', 'createdAt'])
+                      && request.resource.data.messageType in ['preset', 'custom']
+                      && (
+                        (request.resource.data.messageType == 'preset'
+                          && 'presetKey' in request.resource.data
+                          && request.resource.data.presetKey in ['seen_sos', 'contacting_someone', 'coming_to_help', 'contacted_nearby'])
+                        ||
+                        (request.resource.data.messageType == 'custom'
+                          && !('presetKey' in request.resource.data))
+                      )
+                      && request.resource.data.body is string
+                      && request.resource.data.body.size() > 0
+                      && request.resource.data.body.size() <= 280;
+        allow update, delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // `deletion_verifications/{refId}`
+    // -------------------------------------------------------------------------
+    match /deletion_verifications/{refId} {
+      allow get: if isOwner(resource.data.userId);
+      allow create: if isAuthenticated()
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.referenceId == refId
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.keys().hasOnly([
+                      'userId', 'referenceId', 'createdAt', 'expiresAt', 'status'
+                    ])
+                    && request.resource.data.userId is string
+                    && request.resource.data.referenceId is string
+                    && request.resource.data.referenceId.matches('REF-[0-9A-F]{32}')
+                    && request.resource.data.createdAt is timestamp
+                    && request.resource.data.expiresAt is timestamp
+                    && request.resource.data.createdAt <= request.time
+                    && request.resource.data.createdAt >= request.time - duration.value(5, 'm')
+                    && request.resource.data.expiresAt > request.resource.data.createdAt
+                    && request.resource.data.expiresAt <= request.resource.data.createdAt + duration.value(24, 'h');
+      allow list, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Default catch-all deny.
+    // -------------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "716666460286",
+    "project_id": "lisko-25162",
+    "storage_bucket": "lisko-25162.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:716666460286:android:c108c0cb7a6c18d0b0e02f",
+        "android_client_info": {
+          "package_name": "com.example.flutter_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCCaRCMiLcVDj4ls9zH30TfmYa4mtGUmKk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:716666460286:android:3ebc985de98676b7b0e02f",
+        "android_client_info": {
+          "package_name": "com.lisko.safety"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCCaRCMiLcVDj4ls9zH30TfmYa4mtGUmKk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,0 +1,58 @@
+name: flutter_app
+description: A Flutter application.
+publish_to: 'none'
+version: 1.0.8+8
+environment:
+  sdk: '>=3.11.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  google_fonts: ^6.1.0
+  shared_preferences: ^2.2.2
+  geolocator: ^10.1.0
+  vibration: ^3.2.1
+  flutter_local_notifications: ^22.3.0
+  iconify_flutter: ^0.0.7
+  firebase_core: ^4.14.0
+  permission_handler: ^11.3.1
+  background_sms:
+    path: plugins/background_sms
+  flutter_background_service: ^5.1.0
+  cloud_firestore: ^6.9.0
+  cloud_functions: ^6.2.0
+  firebase_app_check: ^0.4.8
+  firebase_auth: ^6.7.0
+  flutter_contacts: 1.1.9
+  geocoding: ^3.0.0
+  pdf: ^3.12.0
+  path_provider: ^2.1.6
+  share_plus: ^10.1.4
+  local_auth: ^2.3.0
+  url_launcher: ^6.3.1
+  file_picker: ^10.2.4
+  syncfusion_flutter_pdf: 27.2.2
+  timezone: ^0.11.0
+  google_mlkit_text_recognition: ^0.14.0
+  pdfx: ^2.6.2
+  qr_flutter: ^4.1.0
+
+dev_dependencies:
+  flutter_launcher_icons: ^0.13.1
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/images/lisko_logo.png
+    - assets/images/map_graphic.png
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/images/lisko_logo.png"
+
+

@@ -11,13 +11,18 @@
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../constants/app_colors.dart';
 import '../firebase_options.dart';
 import '../services/emergency_dispatch_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/notification_service.dart';
+import '../services/permission_service.dart';
+import '../services/student_linking_service.dart';
+import '../services/student_profile_service.dart';
 import 'emergency_alert_screen.dart';
 
 enum WidgetSetupState {
@@ -57,9 +62,13 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
     try {
       const storage = LocalStorageService();
       final bool setupCompleted = await storage.readSetupCompletedStrict();
+      final contacts = await storage.readContacts();
+      final bool hasContacts = contacts.isNotEmpty;
 
-      if (!setupCompleted) {
-        debugPrint('[WidgetSosEmergencyScreen] Verified setup_completed is FALSE.');
+      if (!setupCompleted || !hasContacts) {
+        debugPrint(
+          '[WidgetSosEmergencyScreen] Verified setup_completed is FALSE or contacts list is EMPTY.',
+        );
         if (mounted) {
           setState(() {
             _state = WidgetSetupState.verifiedIncomplete;
@@ -73,16 +82,106 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
         await Firebase.initializeApp(
           options: DefaultFirebaseOptions.currentPlatform,
         );
-        debugPrint('[WidgetSosEmergencyScreen] Best-effort Firebase init succeeded.');
+        debugPrint(
+          '[WidgetSosEmergencyScreen] Best-effort Firebase init succeeded.',
+        );
       } catch (e) {
-        debugPrint('[WidgetSosEmergencyScreen] Best-effort Firebase init note: $e');
+        debugPrint(
+          '[WidgetSosEmergencyScreen] Best-effort Firebase init note: $e',
+        );
       }
 
       try {
         await NotificationService().initialize();
-        debugPrint('[WidgetSosEmergencyScreen] Best-effort NotificationService init succeeded.');
+        debugPrint(
+          '[WidgetSosEmergencyScreen] Best-effort NotificationService init succeeded.',
+        );
       } catch (e) {
-        debugPrint('[WidgetSosEmergencyScreen] Best-effort NotificationService init note: $e');
+        debugPrint(
+          '[WidgetSosEmergencyScreen] Best-effort NotificationService init note: $e',
+        );
+      }
+
+      // Check Active Linked Parent BEFORE GPS check and BEFORE mounting EmergencyAlertScreen
+      bool hasActiveParent = false;
+      try {
+        final linkingSnapshot = await StudentLinkingService().refreshLinksFromServer(
+          timeout: const Duration(seconds: 4),
+        );
+        if (linkingSnapshot != null && linkingSnapshot.activeLinks.isNotEmpty) {
+          hasActiveParent = true;
+        }
+      } catch (_) {}
+
+      if (!hasActiveParent) {
+        try {
+          final profileLoad = await StudentProfileService().loadProfile(
+            timeout: const Duration(seconds: 4),
+          );
+          if (profileLoad.profile?.hasActiveParents == true) {
+            hasActiveParent = true;
+          }
+        } catch (_) {}
+      }
+
+      if (!hasActiveParent) {
+        debugPrint('[WidgetSosEmergencyScreen] No active linked parent found.');
+        await _openParentLinkRequiredAndFinish();
+        return;
+      }
+
+      // Check Location Service (GPS) status before mounting EmergencyAlertScreen
+      final permService = PermissionService();
+      bool serviceEnabled = await permService.isLocationServiceEnabled();
+
+      if (!serviceEnabled) {
+        if (!mounted) return;
+        final bool goSettings = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: const Text(
+              'Location Service is Off',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            content: const Text(
+              'Your phone\'s GPS/Location service is turned off.\n\nPlease turn it on to enable trip monitoring.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Open Settings'),
+              ),
+            ],
+          ),
+        ) ?? false;
+
+        if (goSettings) {
+          await Geolocator.openLocationSettings();
+          await Future.delayed(const Duration(milliseconds: 500));
+          while (WidgetsBinding.instance.lifecycleState !=
+              AppLifecycleState.resumed) {
+            await Future.delayed(const Duration(milliseconds: 500));
+          }
+          if (mounted) {
+            serviceEnabled = await permService.isLocationServiceEnabled();
+          }
+        }
+      }
+
+      if (!serviceEnabled || !mounted) {
+        // GPS remains disabled, user cancelled, or unmounted: close activity cleanly without mounting EmergencyAlertScreen or sending SOS
+        await _finishActivity();
+        return;
+      }
+
+      while (WidgetsBinding.instance.lifecycleState !=
+          AppLifecycleState.resumed) {
+        await Future.delayed(const Duration(milliseconds: 200));
       }
 
       if (mounted) {
@@ -92,7 +191,9 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
         await const LocalStorageService().saveEmergencyActive(true);
       }
     } catch (e, st) {
-      debugPrint('[WidgetSosEmergencyScreen] Setup verification error: $e\n$st');
+      debugPrint(
+        '[WidgetSosEmergencyScreen] Setup verification error: $e\n$st',
+      );
       if (mounted) {
         setState(() {
           _state = WidgetSetupState.verificationError;
@@ -106,6 +207,9 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
     try {
       await _activityChannel.invokeMethod('finishSosActivity');
     } catch (_) {}
+    try {
+      await SystemNavigator.pop();
+    } catch (_) {}
   }
 
   Future<void> _openOnboardingAndFinish() async {
@@ -114,6 +218,23 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
       await _activityChannel.invokeMethod('openOnboardingAndFinish');
     } catch (_) {
       await _finishActivity();
+    }
+  }
+
+  Future<void> _openParentLinkRequiredAndFinish() async {
+    await const LocalStorageService().saveEmergencyActive(false);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('parent_link_required_pending', true);
+    } catch (_) {}
+    try {
+      await _activityChannel.invokeMethod('openParentLinkRequiredAndFinish');
+    } catch (_) {
+      try {
+        await _activityChannel.invokeMethod('openOnboardingAndFinish');
+      } catch (_) {
+        await _finishActivity();
+      }
     }
   }
 
@@ -153,7 +274,7 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
                   ),
                   const SizedBox(height: 24),
                   Text(
-                    'Complete LisKo Setup',
+                    'Setup Required',
                     style: GoogleFonts.plusJakartaSans(
                       fontSize: 24,
                       fontWeight: FontWeight.w800,
@@ -185,7 +306,7 @@ class _WidgetSosEmergencyScreenState extends State<WidgetSosEmergencyScreen> {
                         ),
                       ),
                       child: Text(
-                        'Open LisKo Setup',
+                        'Open LisKo',
                         style: GoogleFonts.plusJakartaSans(
                           fontSize: 16,
                           fontWeight: FontWeight.w700,

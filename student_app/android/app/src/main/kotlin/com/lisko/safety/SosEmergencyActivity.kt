@@ -48,6 +48,15 @@ class SosEmergencyActivity : FlutterActivity() {
                     finish()
                     result.success(true)
                 }
+                "openParentLinkRequiredAndFinish" -> {
+                    val intent = Intent(this, MainActivity::class.java).apply {
+                        putExtra("show_parent_link_required_notice", true)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    }
+                    startActivity(intent)
+                    finish()
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }

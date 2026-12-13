@@ -162,8 +162,6 @@ class HomeDashboardTab extends StatelessWidget {
                 SosWarningBox(
                   key: sosKey,
                   onTap: onSos,
-                  onLongPress: onSos,
-                  onDoubleTap: onSos,
                 ),
                 const SizedBox(height: 24),
                 const TodayActivity(),

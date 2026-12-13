@@ -35,6 +35,7 @@ import 'package:geolocator/geolocator.dart';
 
 import 'package:vibration/vibration.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/local_storage_service.dart';
 import '../services/firebase_service.dart';
 import '../services/notification_service.dart';
@@ -54,9 +55,12 @@ import '../widgets/set_trip_timer_bottom_sheet.dart';
 import 'active_trip_screen.dart';
 import 'contacts_tab.dart';
 import 'home_tab.dart';
+import 'parent_account_screen.dart';
 import 'settings_tab.dart';
 import 'trips_tab.dart';
 import 'emergency_alert_screen.dart';
+import '../services/student_linking_service.dart';
+import '../services/student_profile_service.dart';
 
 /// Main container screen hosting the bottom navigation bar and active trip state.
 class HomeScreen extends StatefulWidget {
@@ -342,12 +346,34 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     _restoreActiveTrip();
     _checkWalkthroughStatus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _checkPendingParentLinkNotice();
+      }
+    });
+  }
+
+  Future<void> _checkPendingParentLinkNotice() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pending = prefs.getBool('parent_link_required_pending') ?? false;
+      if (pending) {
+        await prefs.remove('parent_link_required_pending');
+        if (mounted) {
+          await Future.delayed(const Duration(milliseconds: 300));
+          if (mounted) {
+            _showParentLinkRequiredDialog();
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     debugPrint('[LisKo-BG-Diag] App lifecycle state changed: ${state.name}');
     if (state == AppLifecycleState.resumed) {
+      _checkPendingParentLinkNotice();
       FirebaseService().refreshLocalTrips();
       _checkCompletionFeedback();
       _refreshEmergencyLockFromCache();
@@ -655,6 +681,102 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return _startTrip(destination, duration);
   }
 
+  bool _isShowingLinkDialog = false;
+
+  Future<bool> _hasActiveParentLink() async {
+    try {
+      final snapshot = await StudentLinkingService().refreshLinksFromServer(
+        timeout: const Duration(seconds: 4),
+      );
+      if (snapshot != null && snapshot.activeLinks.isNotEmpty) {
+        return true;
+      }
+    } catch (_) {}
+
+    try {
+      final loadResult = await StudentProfileService().loadProfile(
+        timeout: const Duration(seconds: 4),
+      );
+      if (loadResult.profile?.hasActiveParents == true) {
+        return true;
+      }
+    } catch (_) {}
+
+    return false;
+  }
+
+  Future<bool> _showParentLinkRequiredDialog() async {
+    if (_isShowingLinkDialog || !mounted) return false;
+    _isShowingLinkDialog = true;
+    try {
+      final result = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          backgroundColor: Colors.white,
+          title: Text(
+            'Parent / Guardian Link Required',
+            style: GoogleFonts.plusJakartaSans(
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+              color: AppColors.header,
+            ),
+          ),
+          content: Text(
+            'A linked & acknowledged Parent/Guardian account is required before setting up or starting a trip or using linked emergency features.',
+            style: GoogleFonts.plusJakartaSans(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w500,
+              color: AppColors.body,
+              height: 1.45,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(
+                'Cancel',
+                style: GoogleFonts.plusJakartaSans(
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.header,
+                ),
+              ),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.primary,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              child: Text(
+                'Link Parent Now',
+                style: GoogleFonts.plusJakartaSans(
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+
+      if (result == true && mounted) {
+        Navigator.push<void>(
+          context,
+          MaterialPageRoute(builder: (_) => const ParentAccountScreen()),
+        );
+      }
+      return result ?? false;
+    } finally {
+      _isShowingLinkDialog = false;
+    }
+  }
+
   Future<bool> _startTrip(String selectedDestination, Duration duration) async {
     // Emergency lock: never start a trip while an emergency case is unresolved.
     if (_emergencyLock.isLocked) {
@@ -665,6 +787,15 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await _showEmergencyLockNotice();
       return false;
     }
+
+    final hasParent = await _hasActiveParentLink();
+    if (!hasParent) {
+      if (mounted) {
+        await _showParentLinkRequiredDialog();
+      }
+      return false;
+    }
+
     final canStart = await PermissionService().checkTripRequirements(context);
     if (!canStart) return false;
 
@@ -1543,38 +1674,44 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (_alertScreenOpen || _isPreparingSos) return;
 
     _alertScreenOpen = true;
-    _isPreparingSos = true; // Lock background timeouts
+    _isPreparingSos = true; // Lock background timeouts synchronously on the first line
     await const LocalStorageService().saveEmergencyActive(true);
 
     bool? executed;
     try {
       if (!mounted) return;
-      final permService = PermissionService();
-      await permService.checkTripRequirements(context);
 
-      // Wait for the user to return if they were sent to OS settings.
-      // A small delay ensures the OS has time to transition the app to a paused state
-      // before we evaluate the while condition.
-      await Future.delayed(const Duration(milliseconds: 500));
-      while (WidgetsBinding.instance.lifecycleState !=
-          AppLifecycleState.resumed) {
-        await Future.delayed(const Duration(milliseconds: 500));
+      final hasParent = await _hasActiveParentLink();
+      if (!hasParent) {
+        if (mounted) {
+          await _showParentLinkRequiredDialog();
+        }
+        return;
       }
 
-      if (!mounted) return;
+      final permService = PermissionService();
+      bool serviceEnabled = await permService.isLocationServiceEnabled();
 
-      // Check location service status before showing emergency countdown
-      final serviceEnabled = await permService.isLocationServiceEnabled();
-      if (serviceEnabled) {
-        // Small pause check if native location dialog appears
+      if (!serviceEnabled) {
+        // Show GPS enablement dialog and prompt user to open Location Settings
+        await permService.checkTripRequirements(context);
+
+        // Wait for user to return if sent to OS location settings
         await Future.delayed(const Duration(milliseconds: 500));
         while (WidgetsBinding.instance.lifecycleState !=
             AppLifecycleState.resumed) {
           await Future.delayed(const Duration(milliseconds: 500));
         }
+
+        if (!mounted) return;
+        // Re-check if GPS was enabled upon return
+        serviceEnabled = await permService.isLocationServiceEnabled();
       }
 
-      if (!mounted) return;
+      if (!serviceEnabled || !mounted) {
+        // GPS remains disabled or context unmounted: cleanly abort without pushing EmergencyAlertScreen
+        return;
+      }
 
       executed = await Navigator.push<bool>(
         context,

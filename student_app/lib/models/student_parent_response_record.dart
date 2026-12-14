@@ -12,6 +12,7 @@ class StudentParentResponseRecord {
     required this.body,
     required this.messageType,
     this.presetKey,
+    this.senderName,
     required this.createdAt,
   });
 
@@ -21,7 +22,21 @@ class StudentParentResponseRecord {
   final String body;
   final String messageType;
   final String? presetKey;
+  final String? senderName;
   final DateTime createdAt;
+
+  StudentParentResponseRecord copyWith({String? senderName}) {
+    return StudentParentResponseRecord(
+      responseId: responseId,
+      caseId: caseId,
+      parentUid: parentUid,
+      body: body,
+      messageType: messageType,
+      presetKey: presetKey,
+      senderName: senderName ?? this.senderName,
+      createdAt: createdAt,
+    );
+  }
 
   /// Safely parses a Firestore `emergency_cases/{caseId}/responses/{responseId}` map.
   /// Returns `null` if required fields are missing or malformed.
@@ -50,6 +65,7 @@ class StudentParentResponseRecord {
       body: body,
       messageType: messageType,
       presetKey: _parseNonEmptyString(data['presetKey']),
+      senderName: _parseNonEmptyString(data['senderName']),
       createdAt: createdAt,
     );
   }

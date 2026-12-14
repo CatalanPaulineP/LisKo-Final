@@ -38,6 +38,7 @@ import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart' show Firebase;
 import 'package:flutter/widgets.dart' show WidgetsBinding;
 import 'package:flutter/foundation.dart';
 
@@ -56,10 +57,20 @@ class EmergencyCaseView {
     this.tripLockRequired,
     this.triggeredAt,
     this.seenAt,
+    this.seenByParentUid,
     this.acknowledgedAt,
+    this.acknowledgedByParentUid,
     this.resolvedAt,
+    this.resolvedByParentUid,
+    this.resolvedByStudentUid,
     this.updatedAt,
   });
+
+  static String? _parseNonEmptyString(dynamic raw) {
+    if (raw is! String) return null;
+    final trimmed = raw.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
 
   factory EmergencyCaseView.fromDoc(String docId, Map<String, dynamic>? data) {
     final rawType = (data?['emergencyType'] as String?)?.trim();
@@ -75,8 +86,16 @@ class EmergencyCaseView {
       tripLockRequired: data?['tripLockRequired'] as bool?,
       triggeredAt: _parseDateTime(data?['triggeredAt']),
       seenAt: _parseDateTime(data?['seenAt']),
+      seenByParentUid: _parseNonEmptyString(data?['seenByParentUid']),
       acknowledgedAt: _parseDateTime(data?['acknowledgedAt']),
+      acknowledgedByParentUid: _parseNonEmptyString(
+        data?['acknowledgedByParentUid'],
+      ),
       resolvedAt: _parseDateTime(data?['resolvedAt']),
+      resolvedByParentUid: _parseNonEmptyString(data?['resolvedByParentUid']),
+      resolvedByStudentUid: _parseNonEmptyString(
+        data?['resolvedByStudentUid'],
+      ),
       updatedAt: _parseDateTime(data?['updatedAt']),
     );
   }
@@ -99,8 +118,12 @@ class EmergencyCaseView {
 
   final DateTime? triggeredAt;
   final DateTime? seenAt;
+  final String? seenByParentUid;
   final DateTime? acknowledgedAt;
+  final String? acknowledgedByParentUid;
   final DateTime? resolvedAt;
+  final String? resolvedByParentUid;
+  final String? resolvedByStudentUid;
   final DateTime? updatedAt;
 
   bool get isUnresolved => status != 'resolved';
@@ -191,6 +214,7 @@ class StudentEmergencyLockState {
     required this.lockingCaseIds,
     required this.fromCache,
     this.activeCases = const [],
+    this.resolvedCases = const [],
     this.resolvedCaseIds = const <String>{},
     this.isAuthoritativeServerRead = false,
     this.hasActiveParentLink,
@@ -202,6 +226,7 @@ class StudentEmergencyLockState {
     lockingCaseIds: [],
     fromCache: true,
     activeCases: [],
+    resolvedCases: [],
     resolvedCaseIds: <String>{},
     isAuthoritativeServerRead: false,
     hasActiveParentLink: null,
@@ -215,6 +240,9 @@ class StudentEmergencyLockState {
 
   /// Detailed case projections for active unresolved cases matching lockingCaseIds.
   final List<EmergencyCaseView> activeCases;
+
+  /// Detailed case projections for resolved cases observed in the feed.
+  final List<EmergencyCaseView> resolvedCases;
 
   /// Case ids explicitly confirmed `status == 'resolved'` in the evaluated
   /// `emergency_cases` snapshot.
@@ -249,6 +277,19 @@ class StudentEmergencyLockState {
   /// Primary active emergency case view for UI banner.
   EmergencyCaseView? get primaryActiveCase =>
       activeCases.isNotEmpty ? activeCases.first : null;
+
+  /// Looks up a case projection by [caseId] across active and resolved cases.
+  EmergencyCaseView? findCaseById(String? caseId) {
+    final trimmed = caseId?.trim() ?? '';
+    if (trimmed.isEmpty) return primaryActiveCase;
+    for (final c in activeCases) {
+      if (c.caseId == trimmed) return c;
+    }
+    for (final c in resolvedCases) {
+      if (c.caseId == trimmed) return c;
+    }
+    return null;
+  }
 
   String get studentMessage =>
       'A new trip cannot be started yet. You still have '
@@ -360,6 +401,10 @@ StudentEmergencyLockState evaluateStudentEmergencyLock({
     isLocked: lockingIds.isNotEmpty,
     lockingCaseIds: lockingIds.toList(growable: false),
     activeCases: List.unmodifiable(activeCaseList),
+    resolvedCases: List.unmodifiable(<EmergencyCaseView>[
+      for (final c in cases)
+        if (!c.isUnresolved) c,
+    ]),
     resolvedCaseIds: Set<String>.unmodifiable(resolvedIds),
     isAuthoritativeServerRead: isAuthoritativeServerRead,
     hasActiveParentLink: hasActiveParentLink,
@@ -1038,19 +1083,55 @@ class StudentEmergencyLockService {
     }
   }
 
+  static final Map<String, String> _parentNameCache = <String, String>{};
+
+  @visibleForTesting
+  static void clearParentNameCacheForTesting() {
+    _parentNameCache.clear();
+  }
+
+  /// Resolves a linked Parent's display name from `parents/{parentUid}`
+  /// (authorized for active Students by Firestore Rules), falling back to
+  /// `'Parent'` when unavailable.
+  static Future<String> resolveParentDisplayName(String parentUid) async {
+    final trimmedUid = parentUid.trim();
+    if (trimmedUid.isEmpty) return 'Parent';
+    final cached = _parentNameCache[trimmedUid];
+    if (cached != null) return cached;
+    if (Firebase.apps.isEmpty) return 'Parent';
+
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('parents')
+          .doc(trimmedUid)
+          .get();
+      final rawName = (doc.data()?['fullName'] as String? ?? '').trim();
+      if (rawName.isNotEmpty) {
+        _parentNameCache[trimmedUid] = rawName;
+        return rawName;
+      }
+      return 'Parent';
+    } catch (_) {
+      return 'Parent';
+    }
+  }
+
   /// Watches real-time Parent Quick Responses under `emergency_cases/{caseId}/responses`.
   static Stream<List<StudentParentResponseRecord>> watchCaseResponses(
-    String caseId,
-  ) {
+    String caseId, {
+    bool descending = true,
+  }) {
     final trimmedId = caseId.trim();
-    if (trimmedId.isEmpty) return Stream.value(const []);
+    if (trimmedId.isEmpty || Firebase.apps.isEmpty) {
+      return Stream.value(const []);
+    }
 
     final firestore = FirebaseFirestore.instance;
     return firestore
         .collection('emergency_cases')
         .doc(trimmedId)
         .collection('responses')
-        .orderBy('createdAt', descending: true)
+        .orderBy('createdAt', descending: descending)
         .snapshots()
         .map(
           (snap) => snap.docs

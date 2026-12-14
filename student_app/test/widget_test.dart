@@ -11,7 +11,21 @@ import 'package:flutter_app/main.dart';
 import 'package:flutter_app/services/emergency_dispatch_service.dart';
 import 'package:flutter_app/services/geofence_service.dart';
 import 'package:flutter_app/services/sms_alert_service.dart';
+import 'package:flutter_app/services/student_linking_service.dart';
 import 'package:flutter_app/services/trip_history_export_service.dart';
+
+StudentLinkingService _linkedParentServiceForTest() {
+  return StudentLinkingService.forTesting(
+    resolveUidOverride: () async => 'student_widget_test_uid',
+    watchStudentDocOverride: (_) => Stream.value(
+      const StudentDocSnapshot(
+        studentUid: 'student_widget_test_uid',
+        exists: true,
+        activeParentUids: ['parent_widget_test_uid'],
+      ),
+    ),
+  );
+}
 
 void main() {
   setUpAll(() {
@@ -203,7 +217,9 @@ void main() {
       'walkthrough_completed_v2': true,
       'setup_completed': true,
     });
-    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
 
     expect(find.text('Iskolar'), findsOneWidget);
     await tester.tap(find.text('Contacts'));
@@ -223,7 +239,9 @@ void main() {
       'walkthrough_completed_v2': true,
       'setup_completed': true,
     });
-    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
 
     // 1. Open Set Trip Timer sheet from Home
     final setUpBtn = find.byType(HomeStartButton);
@@ -308,7 +326,9 @@ void main() {
         'walkthrough_completed_v2': true,
         'setup_completed': true,
       });
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
 
       // Rapid double tap on SET UP TRIP
       await tester.tap(find.text('SET UP TRIP').last);
@@ -595,7 +615,9 @@ void main() {
         'walkthrough_completed_v2': true,
         'setup_completed': true,
       });
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
 
       expect(find.text('Iskolar'), findsOneWidget);
       await tester.tap(find.text('Trips'));
@@ -642,7 +664,9 @@ void main() {
         'walkthrough_completed_v2': true,
         'setup_completed': true,
       });
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
 
       // 1. Stage and Start a trip to Campus
       final setUpBtn = find.byType(HomeStartButton);
@@ -699,7 +723,9 @@ void main() {
         'walkthrough_completed_v2': true,
         'setup_completed': true,
       });
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
 
       // 1. Stage and Start a trip
       final setUpBtn = find.byType(HomeStartButton);
@@ -1300,7 +1326,9 @@ void main() {
         'setup_completed': true,
       });
 
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+      MaterialApp(home: HomeScreen(linkingService: _linkedParentServiceForTest())),
+    );
       await tester.pumpAndSettle();
 
       // 1. Initial state: Notification bell has unread indicator

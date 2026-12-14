@@ -80,13 +80,17 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
   let student: UserCred;
   let linkedParent: UserCred;
   let unlinkedParent: UserCred;
+  let unlinkedStudent: UserCred;
   const nowIso = new Date().toISOString();
   const futureIso = new Date(Date.now() + 3600 * 1000).toISOString();
+  const tooFarFutureIso = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  const qrExpiryIso = new Date(Date.now() + 5 * 60 * 1000).toISOString();
 
   beforeAll(async () => {
     student = await createAnonUser();
     linkedParent = await createAnonUser();
     unlinkedParent = await createAnonUser();
+    unlinkedStudent = await createAnonUser();
 
     // Seed controlled pre-linked relationship via Admin SDK
     await adminDb.collection("students").doc(student.uid).set({
@@ -94,6 +98,14 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
       fullName: "Juan Student",
       campus: "PUP",
       activeParentUids: [linkedParent.uid],
+      activeEmergencyCaseIds: [],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("students").doc(unlinkedStudent.uid).set({
+      studentUid: unlinkedStudent.uid,
+      fullName: "Solo Student",
+      campus: "PUP",
+      activeParentUids: [],
       activeEmergencyCaseIds: [],
       updatedAt: Timestamp.now(),
     });
@@ -152,7 +164,42 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
     };
   }
 
-  // --- TRIP SECURITY TESTS (5.1 - 5.22) ---
+  // --- TRIP SECURITY TESTS (5.0A - 5.24) ---
+
+  test("5.0A Authenticated Student can get/check a nonexistent trip document (PASS - 404 Not Found)", async () => {
+    const r = await fsGet(`trips/trip_nonexistent_${runId}`, student.idToken);
+    expect(r.status).toBe(404);
+  });
+
+  test("5.0B Unauthenticated user cannot get/check a nonexistent trip document (DENY)", async () => {
+    const res = await fetch(`${BASE_DOC_URL}/trips/trip_nonexistent_${runId}`);
+    expect(res.status).toBe(403);
+  });
+
+  test("5.0C Unrelated authenticated Student cannot get an existing trip document of another Student (DENY)", async () => {
+    await fsPatch(
+      `trips/trip_${runId}_unrelated_check`,
+      validTripPayload(student.uid),
+      student.idToken
+    );
+    const r = await fsGet(`trips/trip_${runId}_unrelated_check`, unlinkedStudent.idToken);
+    expect(r.status).toBe(403);
+  });
+
+  test("5.0D Authenticated Student checks a nonexistent trip document, then creates a valid trip on the same ID", async () => {
+    const tripId = `trips/trip_check_then_create_${runId}`;
+    // 1. Existence check on nonexistent document -> 404 Not Found (Allowed by rules)
+    const checkRes = await fsGet(tripId, student.idToken);
+    expect(checkRes.status).toBe(404);
+
+    // 2. Create valid trip on the same document ID -> 200 OK
+    const createRes = await fsPatch(tripId, validTripPayload(student.uid), student.idToken);
+    expect(createRes.status).toBe(200);
+
+    // 3. Read back created trip -> 200 OK
+    const readRes = await fsGet(tripId, student.idToken);
+    expect(readRes.status).toBe(200);
+  });
 
   test("5.1 Student creates a complete valid trip (PASS)", async () => {
     const r = await fsPatch(
@@ -664,6 +711,513 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
     expect(r.status).toBe(403);
   });
 
+  test("16A. Unlinked Student can self-resolve own case and remove lock atomically", async () => {
+    const caseId1 = `case_solo_${runId}_1`;
+    const caseId2 = `case_solo_${runId}_2`;
+
+    // Seed caseId2 in unlinkedStudent's activeEmergencyCaseIds and emergency_cases via Admin SDK
+    await adminDb.collection("emergency_cases").doc(caseId2).set({
+      eventId: caseId2,
+      studentUid: unlinkedStudent.uid,
+      tripId: "trip_1",
+      emergencyType: "SOS",
+      status: "new",
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("students").doc(unlinkedStudent.uid).update({
+      activeEmergencyCaseIds: [caseId2],
+      updatedAt: Timestamp.now(),
+    });
+
+    const setupRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${caseId1}`),
+            fields: {
+              userId: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              triggeredAt: ts(nowIso),
+              status: str("active"),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId1}`),
+            fields: {
+              eventId: str(caseId1),
+              studentUid: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId2), str(caseId1)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(setupRes.status).toBe(200);
+
+    const resolveRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId1}`),
+            fields: {
+              studentUid: str(unlinkedStudent.uid),
+              eventId: str(caseId1),
+              status: str("resolved"),
+              resolvedAt: ts(nowIso),
+              resolvedByStudentUid: str(unlinkedStudent.uid),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "resolvedAt", "resolvedByStudentUid", "updatedAt"] },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId2)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(resolveRes.status).toBe(200);
+  });
+
+  test("16B. Student with active Parent cannot self-resolve case", async () => {
+    const caseId = `case_linked_student_${runId}`;
+    await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${caseId}`),
+            fields: {
+              userId: str(student.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              triggeredAt: ts(nowIso),
+              status: str("active"),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              eventId: str(caseId),
+              studentUid: str(student.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${student.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      student.idToken
+    );
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              studentUid: str(student.uid),
+              eventId: str(caseId),
+              status: str("resolved"),
+              resolvedAt: ts(nowIso),
+              resolvedByStudentUid: str(student.uid),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "resolvedAt", "resolvedByStudentUid", "updatedAt"] },
+        },
+        {
+          update: {
+            name: docName(`students/${student.uid}`),
+            fields: { activeEmergencyCaseIds: arr([]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      student.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("16C. Student cannot resolve another Student's emergency case", async () => {
+    const caseId = `case_other_${runId}`;
+    await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${caseId}`),
+            fields: {
+              userId: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              triggeredAt: ts(nowIso),
+              status: str("active"),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              eventId: str(caseId),
+              studentUid: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              studentUid: str(unlinkedStudent.uid),
+              eventId: str(caseId),
+              status: str("resolved"),
+              resolvedAt: ts(nowIso),
+              resolvedByStudentUid: str(student.uid),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "resolvedAt", "resolvedByStudentUid", "updatedAt"] },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      student.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("16D. Student cannot forge resolvedByStudentUid using another UID", async () => {
+    const caseId = `case_forge_${runId}`;
+    await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${caseId}`),
+            fields: {
+              userId: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              triggeredAt: ts(nowIso),
+              status: str("active"),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              eventId: str(caseId),
+              studentUid: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              studentUid: str(unlinkedStudent.uid),
+              eventId: str(caseId),
+              status: str("resolved"),
+              resolvedAt: ts(nowIso),
+              resolvedByStudentUid: str(student.uid),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "resolvedAt", "resolvedByStudentUid", "updatedAt"] },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("16E. Student cannot remove an emergency lock without resolving matching case in same atomic batch", async () => {
+    const caseId = `case_no_case_res_${runId}`;
+    await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${caseId}`),
+            fields: {
+              userId: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              triggeredAt: ts(nowIso),
+              status: str("active"),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              eventId: str(caseId),
+              studentUid: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("16F. Student cannot resolve a case while keeping its ID in activeEmergencyCaseIds", async () => {
+    const caseId = `case_keep_lock_${runId}`;
+    await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${caseId}`),
+            fields: {
+              userId: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              triggeredAt: ts(nowIso),
+              status: str("active"),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              eventId: str(caseId),
+              studentUid: str(unlinkedStudent.uid),
+              tripId: str("trip_1"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([str(caseId)]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              studentUid: str(unlinkedStudent.uid),
+              eventId: str(caseId),
+              status: str("resolved"),
+              resolvedAt: ts(nowIso),
+              resolvedByStudentUid: str(unlinkedStudent.uid),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "resolvedAt", "resolvedByStudentUid", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("16G. Student cannot self-resolve if the case is already resolved", async () => {
+    const caseId = `case_already_res_${runId}`;
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      studentUid: unlinkedStudent.uid,
+      tripId: "trip_1",
+      emergencyType: "SOS",
+      status: "resolved",
+      resolvedAt: Timestamp.now(),
+      resolvedByStudentUid: unlinkedStudent.uid,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              studentUid: str(unlinkedStudent.uid),
+              eventId: str(caseId),
+              status: str("resolved"),
+              resolvedAt: ts(nowIso),
+              resolvedByStudentUid: str(unlinkedStudent.uid),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "resolvedAt", "resolvedByStudentUid", "updatedAt"] },
+        },
+        {
+          update: {
+            name: docName(`students/${unlinkedStudent.uid}`),
+            fields: { activeEmergencyCaseIds: arr([]), updatedAt: ts(nowIso) },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("16H. Student owner cannot change emergencyType during repeat metadata update", async () => {
+    const caseId = `case_change_type_${runId}`;
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      caseId: caseId,
+      studentUid: unlinkedStudent.uid,
+      tripId: "trip_1",
+      emergencyType: "SOS",
+      status: "new",
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+      repeatCount: 1,
+      lastEventId: caseId,
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              studentUid: str(unlinkedStudent.uid),
+              eventId: str(caseId),
+              emergencyType: str("TIMEOUT_ESCALATION"),
+              status: str("new"),
+              repeatCount: { integerValue: "2" },
+              lastEventId: str("evt_2"),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["emergencyType", "repeatCount", "lastEventId", "updatedAt"] },
+        },
+      ],
+      unlinkedStudent.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
   test("17. Quick response authorization works", async () => {
     const caseId = `case_${runId}_2`;
     const okRes = await fsPatch(
@@ -732,7 +1286,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
               parentFullName: str("Unlinked Parent"),
               parentRelationship: str("Parent"),
             },
@@ -746,6 +1300,35 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
       unlinkedParent.idToken
     );
     expect(r.status).toBe(200);
+  });
+
+  test("18C. QR request creation with expiresAt > 10 minutes is denied (DENY)", async () => {
+    const pairId = `link_${student.uid}_${unlinkedParent.uid}_invalid_exp`;
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(student.uid),
+              parentUid: str(unlinkedParent.uid),
+              status: str("pending"),
+              attemptId: str("12345678901234567890123456789012"),
+              expiresAt: ts(tooFarFutureIso),
+              parentFullName: str("Unlinked Parent"),
+              parentRelationship: str("Parent"),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      unlinkedParent.idToken
+    );
+    expect(r.status).toBe(403);
   });
 
   test("19. Student and Parent can read pending QR request; unlinked third party denied", async () => {
@@ -774,7 +1357,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("active"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
               requestedAt: ts(nowIso),
             },
           },
@@ -824,7 +1407,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1011,7 +1594,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("rejected"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateMask: { fieldPaths: ["status", "rejectedAt", "updatedAt"] },
@@ -1039,7 +1622,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(student.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1066,7 +1649,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1094,7 +1677,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(pDirect.uid),
               status: str("active"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1121,7 +1704,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(linkedParent.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1351,7 +1934,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(pAdd.uid),
               status: str("active"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateMask: { fieldPaths: ["status", "approvedAt", "updatedAt"] },
@@ -1394,7 +1977,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1437,7 +2020,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(unlinkedParent.uid),
               status: str("pending"),
               attemptId: str("12345678901234567890123456789012"),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1492,7 +2075,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(pRetry.uid),
               status: str("pending"),
               attemptId: str(oldAttempt),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1518,7 +2101,7 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
               parentUid: str(pRetry.uid),
               status: str("pending"),
               attemptId: str(newAttempt),
-              expiresAt: ts(futureIso),
+              expiresAt: ts(qrExpiryIso),
             },
           },
           updateTransforms: [
@@ -1530,6 +2113,266 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
       pRetry.idToken
     );
     expect(okRetryRes.status).toBe(200);
+  });
+
+  test("35B. Parent relink retry after unlinking succeeds with fresh attempt ID", async () => {
+    const sRelink = await createAnonUser();
+    const pRelink = await createAnonUser();
+    await adminDb.collection("students").doc(sRelink.uid).set({
+      studentUid: sRelink.uid,
+      fullName: "Relink Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("parents").doc(pRelink.uid).set({
+      parentUid: pRelink.uid,
+      fullName: "Relink Parent",
+      updatedAt: Timestamp.now(),
+    });
+
+    const pairId = `link_${sRelink.uid}_${pRelink.uid}`;
+    const oldAttempt = "11111111111111111111111111111111";
+    const unlinkedTime = Timestamp.now();
+
+    await adminDb.collection("account_links").doc(pairId).set({
+      pairId,
+      studentUid: sRelink.uid,
+      parentUid: pRelink.uid,
+      status: "unlinked",
+      attemptId: oldAttempt,
+      requestedAt: unlinkedTime,
+      expiresAt: Timestamp.fromDate(new Date(Date.now() + 600000)),
+      updatedAt: unlinkedTime,
+      unlinkedAt: unlinkedTime,
+      unlinkedByUid: sRelink.uid,
+    });
+
+    // Reusing same attemptId -> denied
+    const sameAttemptRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str(oldAttempt),
+              expiresAt: ts(qrExpiryIso),
+              unlinkedAt: ts(unlinkedTime.toDate().toISOString()),
+              unlinkedByUid: str(sRelink.uid),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      pRelink.idToken
+    );
+    expect(sameAttemptRes.status).toBe(403);
+
+    // Another parent attempting relink -> denied
+    const otherParent = await createAnonUser();
+    const wrongParentRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str("33333333333333333333333333333333"),
+              expiresAt: ts(qrExpiryIso),
+              unlinkedAt: ts(unlinkedTime.toDate().toISOString()),
+              unlinkedByUid: str(sRelink.uid),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      otherParent.idToken
+    );
+    expect(wrongParentRes.status).toBe(403);
+
+    // Relink with expiry > 10 minutes -> denied
+    const farExpRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str("44444444444444444444444444444444"),
+              expiresAt: ts(tooFarFutureIso),
+              unlinkedAt: ts(unlinkedTime.toDate().toISOString()),
+              unlinkedByUid: str(sRelink.uid),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      pRelink.idToken
+    );
+    expect(farExpRes.status).toBe(403);
+
+    // Modifying unlinkedAt during relink -> denied
+    const modUnlinkedAtRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str("55555555555555555555555555555555"),
+              expiresAt: ts(qrExpiryIso),
+              unlinkedAt: ts(new Date().toISOString()),
+              unlinkedByUid: str(sRelink.uid),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      pRelink.idToken
+    );
+    expect(modUnlinkedAtRes.status).toBe(403);
+
+    // Modifying unlinkedByUid during relink -> denied
+    const modUnlinkedByRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str("66666666666666666666666666666666"),
+              expiresAt: ts(qrExpiryIso),
+              unlinkedAt: ts(unlinkedTime.toDate().toISOString()),
+              unlinkedByUid: str(pRelink.uid),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      pRelink.idToken
+    );
+    expect(modUnlinkedByRes.status).toBe(403);
+
+    // Modifying parentFullName metadata during relink -> denied
+    const modMetadataRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str("77777777777777777777777777777777"),
+              expiresAt: ts(qrExpiryIso),
+              unlinkedAt: ts(unlinkedTime.toDate().toISOString()),
+              unlinkedByUid: str(sRelink.uid),
+              parentFullName: str("Forged Parent Name"),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      pRelink.idToken
+    );
+    expect(modMetadataRes.status).toBe(403);
+
+    // Relink with fresh attemptId -> succeeds
+    const newAttempt = "22222222222222222222222222222222";
+    const okRelinkRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              pairId: str(pairId),
+              studentUid: str(sRelink.uid),
+              parentUid: str(pRelink.uid),
+              status: str("pending"),
+              attemptId: str(newAttempt),
+              expiresAt: ts(qrExpiryIso),
+              unlinkedAt: ts(unlinkedTime.toDate().toISOString()),
+              unlinkedByUid: str(sRelink.uid),
+            },
+          },
+          updateTransforms: [
+            { fieldPath: "requestedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      pRelink.idToken
+    );
+    expect(okRelinkRes.status).toBe(200);
+
+    // Student approves newly relinked pending request -> succeeds
+    const approveRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              status: str("active"),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "approvedAt", "updatedAt"] },
+          updateTransforms: [
+            { fieldPath: "approvedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+        {
+          update: {
+            name: docName(`students/${sRelink.uid}`),
+            fields: {
+              activeParentUids: arr([str(pRelink.uid)]),
+            },
+          },
+          updateMask: { fieldPaths: ["activeParentUids", "updatedAt"] },
+          updateTransforms: [
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      sRelink.idToken
+    );
+    expect(approveRes.status).toBe(200);
   });
 
   test("36. Duplicate emergency case ID append is denied", async () => {
@@ -1570,6 +2413,1066 @@ describe("LisKo Spark Firestore Rules (Emulator)", () => {
         },
       ],
       sDupLock.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("37. Last Parent cannot be unlinked while pendingEmergencyEventIds is non-empty", async () => {
+    const sPendingEmg = await createAnonUser();
+    const pPendingEmg = await createAnonUser();
+    const eId = `evt_${runId}_pending_emg`;
+    await adminDb.collection("students").doc(sPendingEmg.uid).set({
+      studentUid: sPendingEmg.uid,
+      fullName: "Pending Event Student",
+      campus: "PUP",
+      activeParentUids: [pPendingEmg.uid],
+      activeEmergencyCaseIds: [],
+      pendingEmergencyEventIds: [eId],
+      updatedAt: Timestamp.now(),
+    });
+    const pairId = `link_${sPendingEmg.uid}_${pPendingEmg.uid}`;
+    await adminDb.collection("account_links").doc(pairId).set({
+      pairId,
+      studentUid: sPendingEmg.uid,
+      parentUid: pPendingEmg.uid,
+      status: "active",
+      attemptId: "12345678901234567890123456789012",
+      requestedAt: Timestamp.now(),
+      expiresAt: Timestamp.fromDate(new Date(Date.now() + 600000)),
+      updatedAt: Timestamp.now(),
+    });
+
+    const badUnlinkRes = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`account_links/${pairId}`),
+            fields: {
+              status: str("unlinked"),
+              unlinkedByUid: str(sPendingEmg.uid),
+            },
+          },
+          updateMask: { fieldPaths: ["status", "unlinkedAt", "unlinkedByUid", "updatedAt"] },
+          updateTransforms: [
+            { fieldPath: "unlinkedAt", setToServerValue: "REQUEST_TIME" },
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+        {
+          update: {
+            name: docName(`students/${sPendingEmg.uid}`),
+            fields: { activeParentUids: arr([]) },
+          },
+          updateMask: { fieldPaths: ["activeParentUids", "updatedAt"] },
+          updateTransforms: [
+            { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+          ],
+        },
+      ],
+      sPendingEmg.idToken
+    );
+    expect(badUnlinkRes.status).toBe(403);
+  });
+
+  test("38. Simultaneous emergency event creation reuses unresolved case without creating duplicate cases", async () => {
+    const sConcurrent = await createAnonUser();
+    await adminDb.collection("students").doc(sConcurrent.uid).set({
+      studentUid: sConcurrent.uid,
+      fullName: "Concurrent Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [],
+      pendingEmergencyEventIds: [],
+      updatedAt: Timestamp.now(),
+    });
+
+    const evtId1 = `evt_${runId}_conc_1`;
+    const evtId2 = `evt_${runId}_conc_2`;
+
+    await Promise.all([
+      adminDb.runTransaction(async (tx) => {
+        const studentSnap = await tx.get(adminDb.collection("students").doc(sConcurrent.uid));
+        const activeIds = studentSnap.data()?.activeEmergencyCaseIds || [];
+        const activeUnresolved = activeIds.length > 0 ? activeIds[0] : null;
+
+        tx.set(adminDb.collection("emergency_events").doc(evtId1), {
+          userId: sConcurrent.uid,
+          emergencyType: "SOS",
+          triggeredAt: Timestamp.now(),
+          status: "active",
+        });
+
+        if (activeUnresolved) {
+          tx.update(adminDb.collection("emergency_cases").doc(activeUnresolved), {
+            updatedAt: Timestamp.now(),
+            lastRepeatedAt: Timestamp.now(),
+            lastEventId: evtId1,
+            repeatCount: 2,
+          });
+        } else {
+          tx.set(adminDb.collection("emergency_cases").doc(evtId1), {
+            eventId: evtId1,
+            caseId: evtId1,
+            studentUid: sConcurrent.uid,
+            emergencyType: "SOS",
+            status: "new",
+            createdAt: Timestamp.now(),
+            updatedAt: Timestamp.now(),
+            repeatCount: 1,
+            lastEventId: evtId1,
+          });
+          tx.set(adminDb.collection("students").doc(sConcurrent.uid), {
+            activeEmergencyCaseIds: [evtId1],
+            updatedAt: Timestamp.now(),
+          }, { merge: true });
+        }
+      }),
+      adminDb.runTransaction(async (tx) => {
+        const studentSnap = await tx.get(adminDb.collection("students").doc(sConcurrent.uid));
+        const activeIds = studentSnap.data()?.activeEmergencyCaseIds || [];
+        const activeUnresolved = activeIds.length > 0 ? activeIds[0] : null;
+
+        tx.set(adminDb.collection("emergency_events").doc(evtId2), {
+          userId: sConcurrent.uid,
+          emergencyType: "SOS",
+          triggeredAt: Timestamp.now(),
+          status: "active",
+        });
+
+        if (activeUnresolved) {
+          tx.update(adminDb.collection("emergency_cases").doc(activeUnresolved), {
+            updatedAt: Timestamp.now(),
+            lastRepeatedAt: Timestamp.now(),
+            lastEventId: evtId2,
+            repeatCount: 2,
+          });
+        } else {
+          tx.set(adminDb.collection("emergency_cases").doc(evtId2), {
+            eventId: evtId2,
+            caseId: evtId2,
+            studentUid: sConcurrent.uid,
+            emergencyType: "SOS",
+            status: "new",
+            createdAt: Timestamp.now(),
+            updatedAt: Timestamp.now(),
+            repeatCount: 1,
+            lastEventId: evtId2,
+          });
+          tx.set(adminDb.collection("students").doc(sConcurrent.uid), {
+            activeEmergencyCaseIds: [evtId2],
+            updatedAt: Timestamp.now(),
+          }, { merge: true });
+        }
+      }),
+    ]);
+
+    const studentFinal = await adminDb.collection("students").doc(sConcurrent.uid).get();
+    const activeCaseIds = studentFinal.data()?.activeEmergencyCaseIds || [];
+    expect(activeCaseIds.length).toBe(1);
+
+    const e1Snap = await adminDb.collection("emergency_events").doc(evtId1).get();
+    const e2Snap = await adminDb.collection("emergency_events").doc(evtId2).get();
+    expect(e1Snap.exists).toBe(true);
+    expect(e2Snap.exists).toBe(true);
+
+    const caseSnap = await adminDb.collection("emergency_cases").doc(activeCaseIds[0]).get();
+    expect(caseSnap.data()?.repeatCount).toBe(2);
+  });
+
+  test("38A. First-time SOS creation succeeds via atomic transaction (PASS 200)", async () => {
+    const sFirst = await createAnonUser();
+    const evtId = `evt_${runId}_38a`;
+    await adminDb.collection("students").doc(sFirst.uid).set({
+      studentUid: sFirst.uid,
+      fullName: "First SOS Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [],
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${evtId}`),
+            fields: {
+              userId: str(sFirst.uid),
+              tripId: str("trip_38a"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${evtId}`),
+            fields: {
+              eventId: str(evtId),
+              caseId: str(evtId),
+              studentUid: str(sFirst.uid),
+              tripId: str("trip_38a"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              repeatCount: { integerValue: "1" },
+              lastEventId: str(evtId),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${sFirst.uid}`),
+            fields: {
+              activeEmergencyCaseIds: arr([str(evtId)]),
+              activeParentUids: arr([]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "activeParentUids", "updatedAt"] },
+        },
+      ],
+      sFirst.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38A_linkedParent. First-time SOS creation for LINKED Student (with activeParentUids = ['p1']) succeeds via atomic transaction (PASS 200)", async () => {
+    const sLinked = await createAnonUser();
+    const evtId = `evt_${runId}_38a_linked`;
+    const parentUid = `parent_${runId}_linked_p1`;
+
+    await adminDb.collection("students").doc(sLinked.uid).set({
+      studentUid: sLinked.uid,
+      fullName: "Linked SOS Student",
+      campus: "PUP",
+      activeParentUids: [parentUid],
+      activeEmergencyCaseIds: [],
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${evtId}`),
+            fields: {
+              userId: str(sLinked.uid),
+              tripId: str("trip_38a_linked"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${evtId}`),
+            fields: {
+              eventId: str(evtId),
+              caseId: str(evtId),
+              studentUid: str(sLinked.uid),
+              tripId: str("trip_38a_linked"),
+              emergencyType: str("SOS"),
+              status: str("new"),
+              repeatCount: { integerValue: "1" },
+              lastEventId: str(evtId),
+              triggeredAt: ts(nowIso),
+              createdAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`students/${sLinked.uid}`),
+            fields: {
+              activeEmergencyCaseIds: arr([str(evtId)]),
+              activeParentUids: arr([str(parentUid)]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "activeParentUids", "updatedAt"] },
+        },
+      ],
+      sLinked.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38B. Repeat SOS on existing unresolved case succeeds via atomic transaction (PASS 200)", async () => {
+    const sRepeat = await createAnonUser();
+    const initialCaseId = `case_${runId}_38b_init`;
+    const repeatEvtId = `evt_${runId}_38b_repeat`;
+
+    await adminDb.collection("students").doc(sRepeat.uid).set({
+      studentUid: sRepeat.uid,
+      fullName: "Repeat SOS Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [initialCaseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(initialCaseId).set({
+      eventId: initialCaseId,
+      caseId: initialCaseId,
+      studentUid: sRepeat.uid,
+      tripId: "trip_38b",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: initialCaseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRepeat.uid),
+              tripId: str("trip_38b"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${initialCaseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+        {
+          update: {
+            name: docName(`students/${sRepeat.uid}`),
+            fields: {
+              activeEmergencyCaseIds: arr([str(initialCaseId)]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      sRepeat.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38B_index2. Repeat SOS with active unresolved case at index 2 succeeds via atomic transaction (PASS 200)", async () => {
+    const sRepeat2 = await createAnonUser();
+    const caseId0 = `case_${runId}_38b_idx2_c0`;
+    const caseId1 = `case_${runId}_38b_idx2_c1`;
+    const targetCaseId = `case_${runId}_38b_idx2_target`;
+    const repeatEvtId = `evt_${runId}_38b_idx2_repeat`;
+
+    await adminDb.collection("students").doc(sRepeat2.uid).set({
+      studentUid: sRepeat2.uid,
+      fullName: "Index 2 Repeat Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId0, caseId1, targetCaseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(targetCaseId).set({
+      eventId: targetCaseId,
+      caseId: targetCaseId,
+      studentUid: sRepeat2.uid,
+      tripId: "trip_38b_idx2",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: targetCaseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRepeat2.uid),
+              tripId: str("trip_38b_idx2"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${targetCaseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+        {
+          update: {
+            name: docName(`students/${sRepeat2.uid}`),
+            fields: {
+              activeEmergencyCaseIds: arr([str(caseId0), str(caseId1), str(targetCaseId)]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      sRepeat2.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38B_index3. Repeat SOS with active unresolved case at index 3 succeeds via atomic transaction (PASS 200)", async () => {
+    const sRepeat3 = await createAnonUser();
+    const caseId0 = `case_${runId}_38b_idx3_c0`;
+    const caseId1 = `case_${runId}_38b_idx3_c1`;
+    const caseId2 = `case_${runId}_38b_idx3_c2`;
+    const targetCaseId = `case_${runId}_38b_idx3_target`;
+    const repeatEvtId = `evt_${runId}_38b_idx3_repeat`;
+
+    await adminDb.collection("students").doc(sRepeat3.uid).set({
+      studentUid: sRepeat3.uid,
+      fullName: "Index 3 Repeat Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId0, caseId1, caseId2, targetCaseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(targetCaseId).set({
+      eventId: targetCaseId,
+      caseId: targetCaseId,
+      studentUid: sRepeat3.uid,
+      tripId: "trip_38b_idx3",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: targetCaseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRepeat3.uid),
+              tripId: str("trip_38b_idx3"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${targetCaseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+        {
+          update: {
+            name: docName(`students/${sRepeat3.uid}`),
+            fields: {
+              activeEmergencyCaseIds: arr([str(caseId0), str(caseId1), str(caseId2), str(targetCaseId)]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["activeEmergencyCaseIds", "updatedAt"] },
+        },
+      ],
+      sRepeat3.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38B_index4. Repeat SOS with active unresolved case at index 4 succeeds via atomic transaction (PASS 200)", async () => {
+    const sRepeat4 = await createAnonUser();
+    const caseId0 = `case_${runId}_38b_idx4_c0`;
+    const caseId1 = `case_${runId}_38b_idx4_c1`;
+    const caseId2 = `case_${runId}_38b_idx4_c2`;
+    const caseId3 = `case_${runId}_38b_idx4_c3`;
+    const targetCaseId = `case_${runId}_38b_idx4_target`;
+    const repeatEvtId = `evt_${runId}_38b_idx4_repeat`;
+
+    for (const cId of [caseId0, caseId1, caseId2, caseId3]) {
+      await adminDb.collection("emergency_cases").doc(cId).set({
+        eventId: cId,
+        caseId: cId,
+        studentUid: sRepeat4.uid,
+        tripId: "trip_other",
+        emergencyType: "SOS",
+        status: "new",
+        repeatCount: 1,
+        lastEventId: cId,
+        triggeredAt: Timestamp.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+    }
+
+    await adminDb.collection("students").doc(sRepeat4.uid).set({
+      studentUid: sRepeat4.uid,
+      fullName: "Index 4 Repeat Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId0, caseId1, caseId2, caseId3, targetCaseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(targetCaseId).set({
+      eventId: targetCaseId,
+      caseId: targetCaseId,
+      studentUid: sRepeat4.uid,
+      tripId: "trip_38b_idx4",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: targetCaseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRepeat4.uid),
+              tripId: str("trip_38b_idx4"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${targetCaseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+        {
+          update: {
+            name: docName(`students/${sRepeat4.uid}`),
+            fields: {
+              studentUid: str(sRepeat4.uid),
+              activeParentUids: arr([]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["studentUid", "activeParentUids", "updatedAt"] },
+        },
+      ],
+      sRepeat4.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38B_index5. Repeat SOS with active unresolved case at index 5 succeeds via atomic transaction (PASS 200)", async () => {
+    const sRepeat5 = await createAnonUser();
+    const caseIds = Array.from({ length: 5 }, (_, i) => `case_${runId}_38b_idx5_c${i}`);
+    const targetCaseId = `case_${runId}_38b_idx5_target`;
+    const repeatEvtId = `evt_${runId}_38b_idx5_repeat`;
+
+    for (const cId of caseIds) {
+      await adminDb.collection("emergency_cases").doc(cId).set({
+        eventId: cId,
+        caseId: cId,
+        studentUid: sRepeat5.uid,
+        tripId: "trip_other",
+        emergencyType: "SOS",
+        status: "new",
+        repeatCount: 1,
+        lastEventId: cId,
+        triggeredAt: Timestamp.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+    }
+
+    await adminDb.collection("students").doc(sRepeat5.uid).set({
+      studentUid: sRepeat5.uid,
+      fullName: "Index 5 Repeat Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [...caseIds, targetCaseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(targetCaseId).set({
+      eventId: targetCaseId,
+      caseId: targetCaseId,
+      studentUid: sRepeat5.uid,
+      tripId: "trip_38b_idx5",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: targetCaseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRepeat5.uid),
+              tripId: str("trip_38b_idx5"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+              caseId: str(targetCaseId),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${targetCaseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+        {
+          update: {
+            name: docName(`students/${sRepeat5.uid}`),
+            fields: {
+              studentUid: str(sRepeat5.uid),
+              activeParentUids: arr([]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["studentUid", "activeParentUids", "updatedAt"] },
+        },
+      ],
+      sRepeat5.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38B_index9. Repeat SOS with active unresolved case at index 9 succeeds via atomic transaction (PASS 200)", async () => {
+    const sRepeat9 = await createAnonUser();
+    const caseIds = Array.from({ length: 9 }, (_, i) => `case_${runId}_38b_idx9_c${i}`);
+    const targetCaseId = `case_${runId}_38b_idx9_target`;
+    const repeatEvtId = `evt_${runId}_38b_idx9_repeat`;
+
+    for (const cId of caseIds) {
+      await adminDb.collection("emergency_cases").doc(cId).set({
+        eventId: cId,
+        caseId: cId,
+        studentUid: sRepeat9.uid,
+        tripId: "trip_other",
+        emergencyType: "SOS",
+        status: "new",
+        repeatCount: 1,
+        lastEventId: cId,
+        triggeredAt: Timestamp.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      });
+    }
+
+    await adminDb.collection("students").doc(sRepeat9.uid).set({
+      studentUid: sRepeat9.uid,
+      fullName: "Index 9 Repeat Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [...caseIds, targetCaseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(targetCaseId).set({
+      eventId: targetCaseId,
+      caseId: targetCaseId,
+      studentUid: sRepeat9.uid,
+      tripId: "trip_38b_idx9",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: targetCaseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRepeat9.uid),
+              tripId: str("trip_38b_idx9"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+              caseId: str(targetCaseId),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${targetCaseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+        {
+          update: {
+            name: docName(`students/${sRepeat9.uid}`),
+            fields: {
+              studentUid: str(sRepeat9.uid),
+              activeParentUids: arr([]),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["studentUid", "activeParentUids", "updatedAt"] },
+        },
+      ],
+      sRepeat9.idToken
+    );
+    expect(r.status).toBe(200);
+  });
+
+  test("38C. Repeat SOS with case belonging to another Student is denied (DENY 403)", async () => {
+    const sOwner = await createAnonUser();
+    const sAttacker = await createAnonUser();
+    const caseId = `case_${runId}_38c_other`;
+    const repeatEvtId = `evt_${runId}_38c_attack`;
+
+    await adminDb.collection("students").doc(sOwner.uid).set({
+      studentUid: sOwner.uid,
+      fullName: "Owner Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      caseId: caseId,
+      studentUid: sOwner.uid,
+      tripId: "trip_38c",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: caseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sAttacker.uid),
+              tripId: str("trip_38c"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+      ],
+      sAttacker.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("38D. Repeat SOS against a resolved case is denied (DENY 403)", async () => {
+    const sRes = await createAnonUser();
+    const caseId = `case_${runId}_38d_resolved`;
+    const repeatEvtId = `evt_${runId}_38d_repeat`;
+
+    await adminDb.collection("students").doc(sRes.uid).set({
+      studentUid: sRes.uid,
+      fullName: "Resolved Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      caseId: caseId,
+      studentUid: sRes.uid,
+      tripId: "trip_38d",
+      emergencyType: "SOS",
+      status: "resolved",
+      repeatCount: 1,
+      lastEventId: caseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sRes.uid),
+              tripId: str("trip_38d"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+      ],
+      sRes.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("38E. Repeat SOS with mismatched trip ID is denied (DENY 403)", async () => {
+    const sMis = await createAnonUser();
+    const caseId = `case_${runId}_38e_trip_mis`;
+    const repeatEvtId = `evt_${runId}_38e_repeat`;
+
+    await adminDb.collection("students").doc(sMis.uid).set({
+      studentUid: sMis.uid,
+      fullName: "Mismatch Trip Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      caseId: caseId,
+      studentUid: sMis.uid,
+      tripId: "trip_correct_alpha",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: caseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sMis.uid),
+              tripId: str("trip_WRONG_beta"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+      ],
+      sMis.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("38F. Repeat SOS with mismatched emergency type is denied (DENY 403)", async () => {
+    const sTypeMis = await createAnonUser();
+    const caseId = `case_${runId}_38f_type_mis`;
+    const repeatEvtId = `evt_${runId}_38f_repeat`;
+
+    await adminDb.collection("students").doc(sTypeMis.uid).set({
+      studentUid: sTypeMis.uid,
+      fullName: "Mismatch Type Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      caseId: caseId,
+      studentUid: sTypeMis.uid,
+      tripId: "trip_38f",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: caseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sTypeMis.uid),
+              tripId: str("trip_38f"),
+              emergencyType: str("TIMEOUT_ESCALATION"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str(repeatEvtId),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+      ],
+      sTypeMis.idToken
+    );
+    expect(r.status).toBe(403);
+  });
+
+  test("38G. Repeat SOS with incorrect lastEventId is denied (DENY 403)", async () => {
+    const sBadLast = await createAnonUser();
+    const caseId = `case_${runId}_38g_bad_last`;
+    const repeatEvtId = `evt_${runId}_38g_repeat`;
+
+    await adminDb.collection("students").doc(sBadLast.uid).set({
+      studentUid: sBadLast.uid,
+      fullName: "Bad Last Event Student",
+      campus: "PUP",
+      activeParentUids: [],
+      activeEmergencyCaseIds: [caseId],
+      updatedAt: Timestamp.now(),
+    });
+    await adminDb.collection("emergency_cases").doc(caseId).set({
+      eventId: caseId,
+      caseId: caseId,
+      studentUid: sBadLast.uid,
+      tripId: "trip_38g",
+      emergencyType: "SOS",
+      status: "new",
+      repeatCount: 1,
+      lastEventId: caseId,
+      triggeredAt: Timestamp.now(),
+      createdAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    });
+
+    const r = await fsCommit(
+      [
+        {
+          update: {
+            name: docName(`emergency_events/${repeatEvtId}`),
+            fields: {
+              userId: str(sBadLast.uid),
+              tripId: str("trip_38g"),
+              emergencyType: str("SOS"),
+              status: str("active"),
+              triggeredAt: ts(nowIso),
+            },
+          },
+        },
+        {
+          update: {
+            name: docName(`emergency_cases/${caseId}`),
+            fields: {
+              repeatCount: { integerValue: "2" },
+              lastEventId: str("evt_WRONG_LAST_EVENT_ID"),
+              lastRepeatedAt: ts(nowIso),
+              updatedAt: ts(nowIso),
+            },
+          },
+          updateMask: { fieldPaths: ["updatedAt", "lastRepeatedAt", "repeatCount", "lastEventId"] },
+        },
+      ],
+      sBadLast.idToken
     );
     expect(r.status).toBe(403);
   });

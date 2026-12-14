@@ -164,6 +164,8 @@ class _TripsTabState extends State<TripsTab>
             .where(
               (t) => [
                 'alert',
+                'resolved',
+                'resolved alert',
                 'expired',
                 'help_requested',
                 'manual sos',
@@ -191,6 +193,8 @@ class _TripsTabState extends State<TripsTab>
           if (_selectedFilter == 'Alert') {
             return [
               'alert',
+              'resolved',
+              'resolved alert',
               'expired',
               'help_requested',
               'manual sos',

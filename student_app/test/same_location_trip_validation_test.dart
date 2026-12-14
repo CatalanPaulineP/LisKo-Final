@@ -19,7 +19,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_app/screens/main_dashboard_screen.dart';
 import 'package:flutter_app/services/geofence_service.dart';
 import 'package:flutter_app/services/local_storage_service.dart';
+import 'package:flutter_app/services/student_linking_service.dart';
 import 'package:flutter_app/widgets/set_trip_timer_bottom_sheet.dart';
+
+StudentLinkingService _activeParentLinkingService() {
+  return StudentLinkingService.forTesting(
+    resolveUidOverride: () async => 'student_test_uid',
+    watchStudentDocOverride: (_) => Stream.value(
+      const StudentDocSnapshot(
+        studentUid: 'student_test_uid',
+        exists: true,
+        activeParentUids: ['parent_test_uid'],
+      ),
+    ),
+  );
+}
 
 Position _mockPosition({required double latitude, required double longitude}) {
   return Position(
@@ -126,7 +140,9 @@ void main() {
       // Override position to Campus
       HomeScreenState.testPositionOverride = _mockPosition(latitude: campusLat, longitude: campusLng);
 
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(linkingService: _activeParentLinkingService())),
+      );
       await tester.pumpAndSettle();
 
       final state = tester.state<HomeScreenState>(find.byType(HomeScreen));
@@ -149,7 +165,9 @@ void main() {
       // Override position to Home
       HomeScreenState.testPositionOverride = _mockPosition(latitude: homeLat, longitude: homeLng);
 
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(linkingService: _activeParentLinkingService())),
+      );
       await tester.pumpAndSettle();
 
       final state = tester.state<HomeScreenState>(find.byType(HomeScreen));
@@ -172,7 +190,9 @@ void main() {
       // Override position to Home
       HomeScreenState.testPositionOverride = _mockPosition(latitude: homeLat, longitude: homeLng);
 
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(linkingService: _activeParentLinkingService())),
+      );
       await tester.pumpAndSettle();
 
       final state = tester.state<HomeScreenState>(find.byType(HomeScreen));
@@ -190,7 +210,9 @@ void main() {
       // Override position to Campus
       HomeScreenState.testPositionOverride = _mockPosition(latitude: campusLat, longitude: campusLng);
 
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(linkingService: _activeParentLinkingService())),
+      );
       await tester.pumpAndSettle();
 
       final state = tester.state<HomeScreenState>(find.byType(HomeScreen));
@@ -214,7 +236,9 @@ void main() {
       // Position set to dummy coordinates (14.8192, 120.9610)
       HomeScreenState.testPositionOverride = _mockPosition(latitude: homeLat, longitude: homeLng);
 
-      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(linkingService: _activeParentLinkingService())),
+      );
       await tester.pumpAndSettle();
 
       final state = tester.state<HomeScreenState>(find.byType(HomeScreen));

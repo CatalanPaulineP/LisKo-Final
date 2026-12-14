@@ -72,6 +72,7 @@ class ParentEmergencyCaseRecord {
     this.snapshotPolicyVersion,
     this.repeatCount = 1,
     this.lastRepeatedAt,
+    this.lastEventId,
   });
 
   final String caseId;
@@ -171,11 +172,13 @@ class ParentEmergencyCaseRecord {
       snapshotPolicyVersion: snapshotVersion,
       repeatCount: repeatCount,
       lastRepeatedAt: lastRepeatedAt,
+      lastEventId: _parseNonEmptyString(data['lastEventId']),
     );
   }
 
   final int repeatCount;
   final DateTime? lastRepeatedAt;
+  final String? lastEventId;
   bool get isRepeated => repeatCount > 1;
 }
 

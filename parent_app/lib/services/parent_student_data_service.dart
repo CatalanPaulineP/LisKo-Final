@@ -251,6 +251,7 @@ class StudentEmergencyRecord {
     required this.emergencyType,
     required this.triggeredAt,
     required this.rawStatus,
+    this.caseId,
     this.location,
   });
 
@@ -261,6 +262,7 @@ class StudentEmergencyRecord {
   final StudentEmergencyType emergencyType;
   final DateTime triggeredAt;
   final String rawStatus;
+  final String? caseId;
   final StudentLocationCoordinates? location;
 
   String get displayTypeLabel => emergencyType.displayLabel;
@@ -299,6 +301,7 @@ class StudentEmergencyRecord {
     final tripId = data['tripId'] is String
         ? (data['tripId'] as String).trim()
         : '';
+    final caseId = _parseNonEmptyString(data['caseId']);
     final location = StudentLocationCoordinates.tryParse(
       data['latitude'],
       data['longitude'],
@@ -312,6 +315,7 @@ class StudentEmergencyRecord {
       emergencyType: StudentEmergencyType.fromRaw(rawEmergencyType),
       triggeredAt: triggeredAt,
       rawStatus: rawStatus,
+      caseId: caseId,
       location: location,
     );
   }

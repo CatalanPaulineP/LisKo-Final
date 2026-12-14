@@ -982,11 +982,15 @@ Future<void> _handleBackgroundNotificationAction(
 
         if (dest.isNotEmpty) {
           try {
+            final bgStudentUid = await FirebaseService().ensureAnonymousAuth();
             await SmsAlertService().dispatchPrimaryArrivalSms(
               destination: dest,
+              studentUid: bgStudentUid,
             );
           } catch (e) {
-            debugPrint('[LisKo-BG-Diag] Primary safe arrival SMS notice: $e');
+            debugPrint(
+              '[LisKo-BG-Diag] Primary safe arrival SMS notice (${e.runtimeType}).',
+            );
           }
         }
 
@@ -1411,27 +1415,19 @@ Future<BgEmergencyDispatchResult> _executeBackgroundEmergencyEscalation({
     permissionDenied = (locationError == 'Permission Denied');
 
     try {
-      if (effectiveIsManualSos) {
-        sentList = await SmsAlertService().sendManualSos(
-          latitude: lat,
-          longitude: lng,
-          accuracy: acc,
-          locationError: locationError,
-          isLastKnown: isLastKnown,
-          locationCapturedAt: locationCapturedAt,
-        );
-      } else {
-        sentList = await SmsAlertService().dispatchEmergencyAlert(
-          destination: destination,
-          latitude: lat,
-          longitude: lng,
-          accuracy: acc,
-          locationError: locationError,
-          isArrived: freshIsArrived,
-          isLastKnown: isLastKnown,
-          locationCapturedAt: locationCapturedAt,
-        );
-      }
+      sentList = await dispatchBackgroundEmergencySms(
+        firebaseService: firebaseService,
+        smsAlertService: SmsAlertService(),
+        isManualSos: effectiveIsManualSos,
+        destination: destination,
+        latitude: lat,
+        longitude: lng,
+        accuracy: acc,
+        locationError: locationError,
+        isArrived: freshIsArrived,
+        isLastKnown: isLastKnown,
+        locationCapturedAt: locationCapturedAt,
+      );
       await NotificationService().showEmergencySentNotification(
         sentList,
         permissionDenied: permissionDenied,
@@ -1503,6 +1499,62 @@ Future<BgEmergencyDispatchResult> _executeBackgroundEmergencyEscalation({
 }
 
 @visibleForTesting
+Future<List<String>> dispatchBackgroundEmergencySms({
+  required FirebaseService firebaseService,
+  required SmsAlertService smsAlertService,
+  required bool isManualSos,
+  required String destination,
+  double? latitude,
+  double? longitude,
+  double? accuracy,
+  String? locationError,
+  bool isArrived = true,
+  bool isLastKnown = false,
+  DateTime? locationCapturedAt,
+}) async {
+  String? bgStudentUid;
+  try {
+    bgStudentUid = await firebaseService.ensureAnonymousAuth();
+  } catch (e) {
+    debugPrint(
+      '[LisKo-BG-Diag] Failed to resolve studentUid for background SMS (${e.runtimeType}).',
+    );
+    bgStudentUid = null;
+  }
+
+  final normalizedUid = bgStudentUid?.trim();
+  if (normalizedUid == null || normalizedUid.isEmpty) {
+    debugPrint(
+      '[LisKo-BG-Diag] No verified studentUid available for background SMS; dispatching to 0 recipients.',
+    );
+    return <String>[];
+  }
+
+  if (isManualSos) {
+    return smsAlertService.sendManualSos(
+      studentUid: normalizedUid,
+      latitude: latitude,
+      longitude: longitude,
+      accuracy: accuracy,
+      locationError: locationError,
+      isLastKnown: isLastKnown,
+      locationCapturedAt: locationCapturedAt,
+    );
+  }
+  return smsAlertService.dispatchEmergencyAlert(
+    destination: destination,
+    studentUid: normalizedUid,
+    latitude: latitude,
+    longitude: longitude,
+    accuracy: accuracy,
+    locationError: locationError,
+    isArrived: isArrived,
+    isLastKnown: isLastKnown,
+    locationCapturedAt: locationCapturedAt,
+  );
+}
+
+@visibleForTesting
 Future<EmergencyEventRecordingOutcome> finalizeBackgroundEmergencyPostSms({
   required LocalStorageService storage,
   required FirebaseService firebaseService,
@@ -1525,6 +1577,7 @@ Future<EmergencyEventRecordingOutcome> finalizeBackgroundEmergencyPostSms({
   // Local lock service uses only SharedPreferences (the supported
   // cross-isolate persistence mechanism), so it is safe to instantiate and
   // use inside the background isolate. No Firestore access happens here.
+  final bgStudentUid = await firebaseService.ensureAnonymousAuth();
   final lockService = emergencyLockService ?? StudentEmergencyLockService();
   final String recordId = tripId.isNotEmpty ? tripId : emergencyEventId;
 
@@ -1533,8 +1586,8 @@ Future<EmergencyEventRecordingOutcome> finalizeBackgroundEmergencyPostSms({
   // emergencyEventId of the request (never a second id) and appends to any
   // existing unresolved lock ids without disturbing them.
   if (emergencyEventRequest != null) {
-    await lockService.addLocalLockCaseId(emergencyEventId);
-    await OfflineSyncService().enqueueEmergencyEvent(emergencyEventRequest);
+    await lockService.addLocalLockCaseId(emergencyEventId, studentUid: bgStudentUid);
+    await OfflineSyncService().enqueueEmergencyEvent(emergencyEventRequest, studentUid: bgStudentUid);
   }
 
   try {
@@ -1572,12 +1625,13 @@ Future<EmergencyEventRecordingOutcome> finalizeBackgroundEmergencyPostSms({
 
   if (emergencyEventRequest != null) {
     try {
-      final current = await storage.readEmergencyTripLockCaseIds() ??
+      final current = await storage.readEmergencyTripLockCaseIds(studentUid: bgStudentUid) ??
           const <String>[];
       if (!current.contains(emergencyEventId)) {
         await storage.saveEmergencyTripLock(
           locked: true,
           caseIds: [...current, emergencyEventId],
+          studentUid: bgStudentUid,
         );
       }
     } catch (e) {
@@ -1620,8 +1674,8 @@ Future<EmergencyEventRecordingOutcome> finalizeBackgroundEmergencyPostSms({
     );
     if (outcome.isRecorded) {
       final lockCaseId = outcome.receipt?.caseId ?? emergencyEventId;
-      await storage.saveActiveEmergencyCaseId(lockCaseId);
-      await lockService.addLocalLockCaseId(lockCaseId);
+      await storage.saveActiveEmergencyCaseId(lockCaseId, studentUid: bgStudentUid);
+      await lockService.addLocalLockCaseId(lockCaseId, studentUid: bgStudentUid);
       await OfflineSyncService().removeEmergencyQueueItem(emergencyEventId);
     }
     return outcome;

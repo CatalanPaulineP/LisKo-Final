@@ -93,8 +93,8 @@ void main() {
       'Scenario 2b: combineTripsForTesting verifies actual local-cloud map merging and timestamp preservation',
       () {
         final fbService = FirebaseService();
-        final completionTime = DateTime(2026, 11, 10, 10, 46);
-        final startTime = DateTime(2026, 11, 10, 10, 0);
+        final startTime = DateTime.now().subtract(const Duration(hours: 2));
+        final completionTime = startTime.add(const Duration(minutes: 46));
 
         final localTrips = [
           TripRecord(
@@ -258,8 +258,8 @@ void main() {
       'Scenario 9: Stable tripId matching merges transient warning record and finalized outcome into strictly ONE record',
       () {
         final fbService = FirebaseService();
-        final startTime = DateTime(2026, 11, 10, 10, 0);
-        final completionTime = DateTime(2026, 11, 10, 10, 46);
+        final startTime = DateTime.now().subtract(const Duration(hours: 2));
+        final completionTime = startTime.add(const Duration(minutes: 46));
 
         // Record A (stale cloud warning record with same tripId)
         final currentTrips = [
@@ -302,6 +302,7 @@ void main() {
       'Scenario 10: Separate trips 10-30 minutes apart to the same destination with different trip IDs are 100% PRESERVED as separate trips',
       () {
         final fbService = FirebaseService();
+        final baseTime = DateTime.now().subtract(const Duration(hours: 3));
 
         final trips = [
           TripRecord(
@@ -309,7 +310,7 @@ void main() {
             destination: 'Campus',
             durationMinutes: 30,
             status: 'Arrived Safely',
-            timestamp: DateTime(2026, 11, 10, 8, 0),
+            timestamp: baseTime,
             wasExtended: false,
           ),
           TripRecord(
@@ -317,7 +318,7 @@ void main() {
             destination: 'Campus',
             durationMinutes: 30,
             status: 'Arrived Safely',
-            timestamp: DateTime(2026, 11, 10, 8, 15), // 15 mins apart!
+            timestamp: baseTime.add(const Duration(minutes: 15)), // 15 mins apart!
             wasExtended: false,
           ),
         ];

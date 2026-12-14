@@ -191,6 +191,17 @@ void main() {
 
       expect((await firstUnlink).isSuccess, isTrue);
     });
+
+    test('21. generateAttemptId produces 32 cryptographically secure hex characters', () {
+      final attempt1 = ParentLinkingService.generateAttemptId();
+      final attempt2 = ParentLinkingService.generateAttemptId();
+
+      expect(attempt1.length, 32);
+      expect(attempt2.length, 32);
+      expect(RegExp(r'^[0-9a-f]{32}$').hasMatch(attempt1), isTrue);
+      expect(RegExp(r'^[0-9a-f]{32}$').hasMatch(attempt2), isTrue);
+      expect(attempt1, isNot(equals(attempt2)));
+    });
   });
 
   group('Parent App Linking UI widget tests', () {

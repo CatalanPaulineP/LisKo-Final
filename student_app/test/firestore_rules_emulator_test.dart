@@ -34,10 +34,11 @@ void main() {
     // Helper functions
     // -------------------------------------------------------------------------
     group('1. Helper functions', () {
-      test('[source-text] isAuthenticated, isOwner, isActiveParentOf present', () {
+      test('[source-text] isAuthenticated, isOwner, isActiveParentOf, isActiveStudentOf present', () {
         expect(r, contains('function isAuthenticated()'));
         expect(r, contains('function isOwner(userId)'));
         expect(r, contains('function isActiveParentOf(studentUid)'));
+        expect(r, contains('function isActiveStudentOf(parentUid)'));
       });
 
       test('[source-text] isNonEmptyString helper present and used', () {
@@ -138,8 +139,9 @@ void main() {
     // parents/{parentUid}  (R2)
     // -------------------------------------------------------------------------
     group('3. parents — R2 schema validation', () {
-      test('[source-text] parentUid UID match enforced', () {
+      test('[source-text] parentUid UID match and active student read rule enforced', () {
         expect(r, contains('match /parents/{parentUid}'));
+        expect(r, contains('allow get: if isOwner(parentUid) || isActiveStudentOf(parentUid);'));
         expect(r, contains('request.resource.data.parentUid == parentUid'));
       });
 
@@ -259,8 +261,14 @@ void main() {
         );
       });
 
-      test('[source-text] dual read permissions for student and parent', () {
-        expect(r, contains('allow read: if isOwner(resource.data.userId)'));
+      test('[source-text] dual get permissions for student, parent, and nonexistent doc check', () {
+        expect(r, contains('allow get: if (resource == null && isAuthenticated())'));
+        expect(r, contains('|| isOwner(resource.data.userId)'));
+        expect(r, contains('|| isActiveParentOf(resource.data.userId);'));
+      });
+
+      test('[source-text] dual list permissions for student and parent', () {
+        expect(r, contains('allow list: if isOwner(resource.data.userId)'));
         expect(r, contains('|| isActiveParentOf(resource.data.userId);'));
       });
     });
@@ -295,6 +303,11 @@ void main() {
           r,
           contains('&& request.resource.data.triggeredAt is timestamp'),
         );
+      });
+
+      test('[source-text] first-time and repeat SOS authorization paths present', () {
+        expect(r, contains("// 1. First-time SOS: Creates matching new case doc where caseId == eventId"));
+        expect(r, contains("// 2. Repeat SOS: Updates existing active unresolved case doc where lastEventId == eventId"));
       });
 
       test('[source-text] latitude optional but validated on event create', () {
@@ -363,8 +376,9 @@ void main() {
         expect(
           r,
           contains(
-            "'eventId', 'studentUid', 'tripId', 'emergencyType',\n"
+            "'eventId', 'caseId', 'studentUid', 'tripId', 'emergencyType',\n"
             "                      'triggeredAt', 'status', 'createdAt', 'updatedAt',\n"
+            "                      'repeatCount', 'lastEventId',\n"
             "                      'latitude', 'longitude'",
           ),
         );
@@ -569,6 +583,65 @@ void main() {
       test('[source-text] catch-all deny present', () {
         expect(r, contains('match /{document=**}'));
         expect(r, contains('allow read, write: if false;'));
+      });
+    });
+
+    // -------------------------------------------------------------------------
+    // Student SOS Self-Resolution — NO ACTIVE PARENT LINK
+    // -------------------------------------------------------------------------
+    group('11. Student SOS Self-Resolution — NO ACTIVE PARENT LINK', () {
+      test('[source-text] emergency_cases has Student self-resolution rule for empty activeParentUids', () {
+        expect(r, contains("// 2. Student Self-Resolution (WHEN NO ACTIVE PARENT LINK EXISTS)"));
+        expect(r, contains("isOwner(resource.data.studentUid)"));
+        expect(r, contains("get(/databases/\$(database)/documents/students/\$(resource.data.studentUid)).data.get('activeParentUids', []).size() == 0"));
+        expect(r, contains("getAfter(/databases/\$(database)/documents/students/\$(resource.data.studentUid)).data.get('activeParentUids', []).size() == 0"));
+      });
+
+      test('[source-text] emergency_cases Student self-resolution enforces resolvedByStudentUid', () {
+        expect(r, contains("request.resource.data.resolvedByStudentUid == request.auth.uid"));
+      });
+
+      test('[source-text] students emergency lock removal has Student self-resolution rule for empty activeParentUids', () {
+        expect(r, contains("// 3.5. Student owner atomically removes exactly 1 emergency case lock ID (WHEN NO ACTIVE PARENT LINK EXISTS)."));
+        expect(r, contains("resource.data.get('activeParentUids', []).size() == 0"));
+        expect(r, contains("request.resource.data.get('activeParentUids', []).size() == 0"));
+        expect(r, contains("getAfter(/databases/\$(database)/documents/emergency_cases/\$(resource.data.activeEmergencyCaseIds[0])).data.resolvedByStudentUid == request.auth.uid"));
+      });
+
+      test('[source-text] Student self-resolution enforces atomic removal from activeEmergencyCaseIds', () {
+        expect(
+          r,
+          contains("!(caseId in getAfter(/databases/\$(database)/documents/students/\$(resource.data.studentUid)).data.get('activeEmergencyCaseIds', []))"),
+        );
+      });
+    });
+
+    // -------------------------------------------------------------------------
+    // Emergency Case Creation & Repeat Event Metadata Rules
+    // -------------------------------------------------------------------------
+    group('12. Emergency Case Creation & Repeat Event Metadata Rules', () {
+      test('[source-text] emergency_cases allow create includes caseId, repeatCount, and lastEventId', () {
+        expect(r, contains("'eventId', 'caseId', 'studentUid', 'tripId', 'emergencyType'"));
+        expect(r, contains("'repeatCount', 'lastEventId'"));
+      });
+
+      test('[source-text] emergency_cases has Student owner repeat metadata update rule restricting immutable emergencyType', () {
+        expect(r, contains("// 1.5. Student owner updates repeat-event metadata on an active unresolved emergency case."));
+        expect(r, contains("request.resource.data.emergencyType == resource.data.emergencyType"));
+        expect(r, contains("request.resource.data.status == resource.data.status"));
+        expect(r, contains("resource.data.status in ['new', 'seen', 'acknowledged']"));
+      });
+
+      test('[source-text] Student repeat update affectedKeys excludes emergencyType, studentUid, eventId, caseId, tripId', () {
+        expect(
+          r,
+          contains(
+            "request.resource.data.diff(resource.data).affectedKeys().hasOnly([\n"
+            "                        'updatedAt', 'lastRepeatedAt', 'repeatCount', 'lastEventId',\n"
+            "                        'latitude', 'longitude'\n"
+            "                      ])",
+          ),
+        );
       });
     });
   });

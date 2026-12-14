@@ -36,6 +36,7 @@ import 'package:google_fonts/google_fonts.dart';
 
 import '../constants/app_colors.dart';
 import '../constants/app_icons.dart';
+import '../services/firebase_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/location_service.dart';
 import '../services/permission_service.dart';
@@ -370,7 +371,14 @@ class NotificationPermissionScreen extends StatelessWidget {
 // STEP 3: TRUSTED CONTACTS SCREEN
 // =============================================================================
 class TrustedContactsScreen extends StatefulWidget {
-  const TrustedContactsScreen({super.key});
+  const TrustedContactsScreen({
+    super.key,
+    this.firebaseService,
+    this.storageService,
+  });
+
+  final FirebaseService? firebaseService;
+  final LocalStorageService? storageService;
 
   @override
   State<TrustedContactsScreen> createState() => _TrustedContactsScreenState();
@@ -378,7 +386,50 @@ class TrustedContactsScreen extends StatefulWidget {
 
 class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
   bool manualFormExpanded = false;
+  bool _isSavingContacts = false;
   final List<ContactPerson> savedContacts = [];
+
+  FirebaseService get _firebaseService =>
+      widget.firebaseService ?? FirebaseService();
+  LocalStorageService get _storage =>
+      widget.storageService ?? const LocalStorageService();
+
+  /// Persists [savedContacts] strictly under the authenticated Student UID.
+  ///
+  /// Never writes to an unscoped legacy key. If authentication is not yet
+  /// available, contacts remain safely retained in [savedContacts] in-memory
+  /// until authenticated persistence succeeds.
+  Future<bool> _persistContacts({bool showErrorOnFailure = false}) async {
+    final studentUid = await _firebaseService.ensureAnonymousAuth();
+    final normalizedUid = studentUid?.trim();
+    if (normalizedUid == null || normalizedUid.isEmpty) {
+      if (showErrorOnFailure && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Student sign-in is not ready yet. Your contacts are kept on this screen — please check your connection and tap Continue again.',
+            ),
+          ),
+        );
+      }
+      return false;
+    }
+
+    final saved = await _storage.saveContacts(
+      List<ContactPerson>.from(savedContacts),
+      studentUid: normalizedUid,
+    );
+    if (!saved && showErrorOnFailure && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not save your trusted contacts. Please tap Continue again.',
+          ),
+        ),
+      );
+    }
+    return saved;
+  }
 
   Future<void> _openContactsImport() async {
     if (savedContacts.length >= 5) {
@@ -460,15 +511,7 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
           (c) => ContactPerson.isSamePhoneNumber(c.phone, finalContact.phone),
         )) {
           setState(() => savedContacts.add(finalContact));
-
-          final storage = const LocalStorageService();
-          final currentSaved = await storage.readContacts();
-          if (!currentSaved.any(
-            (c) => ContactPerson.isSamePhoneNumber(c.phone, finalContact.phone),
-          )) {
-            currentSaved.add(finalContact);
-            await storage.saveContacts(currentSaved);
-          }
+          await _persistContacts();
         } else {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
@@ -586,6 +629,7 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
 
     if (confirmed == true && mounted) {
       setState(() => savedContacts.remove(contact));
+      await _persistContacts();
     }
   }
 
@@ -603,8 +647,7 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
           setState(() {
             savedContacts[index] = edited;
           });
-          final storage = const LocalStorageService();
-          await storage.saveContacts(savedContacts);
+          await _persistContacts();
         },
       ),
     );
@@ -617,12 +660,17 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
       title: 'Add Trusted Contacts',
       subtitle: 'Add people we can contact if you need help during a trip.',
       bottom: PrimaryButton(
-        label: 'Continue',
-        onPressed: savedContacts.isEmpty
+        label: _isSavingContacts ? 'Saving...' : 'Continue',
+        onPressed: (savedContacts.isEmpty || _isSavingContacts)
             ? null
             : () async {
-                await const LocalStorageService().saveContacts(savedContacts);
-                if (!context.mounted) return;
+                setState(() => _isSavingContacts = true);
+                final persisted = await _persistContacts(
+                  showErrorOnFailure: true,
+                );
+                if (!mounted) return;
+                setState(() => _isSavingContacts = false);
+                if (!persisted || !context.mounted) return;
                 Navigator.push(
                   context,
                   createRoute(const SmsPermissionScreen()),
@@ -687,15 +735,7 @@ class _TrustedContactsScreenState extends State<TrustedContactsScreen> {
                     savedContacts.add(contact);
                     manualFormExpanded = false;
                   });
-                  final storage = const LocalStorageService();
-                  final currentSaved = await storage.readContacts();
-                  if (!currentSaved.any(
-                    (c) =>
-                        ContactPerson.isSamePhoneNumber(c.phone, contact.phone),
-                  )) {
-                    currentSaved.add(contact);
-                    await storage.saveContacts(currentSaved);
-                  }
+                  await _persistContacts();
                 } else {
                   ScaffoldMessenger.of(context).showSnackBar(
                     const SnackBar(
@@ -3784,7 +3824,8 @@ class _SetupChecklistState extends State<SetupChecklist> {
     final permService = PermissionService();
 
     final notif = await permService.checkNotificationPermission();
-    final contacts = await storage.readContacts();
+    final studentUid = await FirebaseService().ensureAnonymousAuth();
+    final contacts = await storage.readContacts(studentUid: studentUid);
     final sms = await permService.checkSmsPermission();
     final loc = await permService.checkLocationPermission();
     final gps = await permService.isLocationServiceEnabled();

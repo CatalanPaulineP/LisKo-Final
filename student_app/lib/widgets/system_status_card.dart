@@ -1,7 +1,8 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 
 import '../constants/app_colors.dart';
 import '../constants/app_icons.dart';
+import '../services/firebase_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/permission_service.dart';
 import 'app_icon.dart';
@@ -64,7 +65,8 @@ class _SystemReadyCardState extends State<SystemReadyCard>
     const storage = LocalStorageService();
     final permService = PermissionService();
 
-    final contacts = await storage.readContacts();
+    final studentUid = await FirebaseService().ensureAnonymousAuth();
+    final contacts = await storage.readContacts(studentUid: studentUid);
     final defaultMins = await storage.readDefaultTravelDuration();
 
     final notificationsEnabled = await permService.checkNotificationPermission();

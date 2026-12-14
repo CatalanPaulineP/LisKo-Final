@@ -8,6 +8,7 @@ import 'package:parent_app/services/parent_emergency_lifecycle_service.dart';
 import 'package:parent_app/services/parent_linking_service.dart';
 import 'package:parent_app/services/parent_profile_service.dart';
 import 'package:parent_app/services/parent_student_data_service.dart';
+import 'package:parent_app/widgets/ui_helpers.dart';
 
 ParentProfileService _confirmedProfileService() {
   return ParentProfileService.forTesting(
@@ -842,6 +843,188 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.textContaining('SOS REPEATED ×2'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'repeat SOS with both events and cases streams keeps count at 1 and clears completely on resolution',
+      (tester) async {
+        tester.view.physicalSize = const Size(900, 1800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final casesCtrl = StreamController<RawFirestoreQuerySnapshot>();
+        final eventsCtrl = StreamController<RawFirestoreQuerySnapshot>();
+        addTearDown(casesCtrl.close);
+        addTearDown(eventsCtrl.close);
+
+        final linking = ParentLinkingService.forTesting(
+          resolveUidOverride: () async => 'parent-1',
+          watchLinksOverride: (_) => Stream.value(
+            ParentLinksSnapshot(links: [_activeLink('pair-a', 'student-a')]),
+          ),
+          watchStudentsOverride: (_) => Stream.value(
+            LinkedStudentsSnapshot(
+              students: [_studentProfile('student-a', 'Vivo Student')],
+            ),
+          ),
+        );
+
+        final dataService = ParentStudentDataService.forTesting(
+          watchQueryOverride: (spec) {
+            if (spec.collection ==
+                ParentStudentDataService.emergencyEventsCollection) {
+              return eventsCtrl.stream;
+            }
+            return Stream.value(
+              const RawFirestoreQuerySnapshot(docs: [], isFromCache: false),
+            );
+          },
+        );
+
+        final lifecycleService = ParentEmergencyLifecycleService.forTesting(
+          resolveUidOverride: () async => 'parent-1',
+          watchQueryOverride: (_) => casesCtrl.stream,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ParentHomeScreen(
+              uid: 'parent-1',
+              profileService: _confirmedProfileService(),
+              linkingService: linking,
+              studentDataService: dataService,
+              emergencyLifecycleService: lifecycleService,
+            ),
+          ),
+        );
+
+        final t1 = Timestamp.fromDate(DateTime(2026, 12, 8, 10, 0));
+        final t2 = Timestamp.fromDate(DateTime(2026, 12, 8, 10, 2));
+        final t3 = Timestamp.fromDate(DateTime(2026, 12, 8, 10, 4));
+
+        RawFirestoreDoc makeEvent(
+          String id, {
+          String? caseId,
+          required Timestamp ts,
+        }) {
+          return RawFirestoreDoc(
+            id: id,
+            data: <String, dynamic>{
+              'userId': 'student-a',
+              'tripId': 'trip-1',
+              'emergencyType': 'SOS',
+              'triggeredAt': ts,
+              'status': 'active',
+              'caseId': ?caseId,
+            },
+          );
+        }
+
+        // 1. First SOS: 1 event + 1 case
+        eventsCtrl.add(
+          RawFirestoreQuerySnapshot(
+            docs: [makeEvent('evt-1', caseId: 'evt-1', ts: t1)],
+            isFromCache: false,
+          ),
+        );
+        casesCtrl.add(
+          RawFirestoreQuerySnapshot(
+            docs: [
+              caseDoc(
+                caseId: 'evt-1',
+                eventId: 'evt-1',
+                studentUid: 'student-a',
+                status: 'new',
+                repeatCount: 1,
+              ),
+            ],
+            isFromCache: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('View Emergency Details'), findsOneWidget);
+        expect(find.text('1'), findsWidgets);
+
+        // 2. Repeat SOS (#2 and #3): new event IDs pointing to caseId='evt-1'
+        eventsCtrl.add(
+          RawFirestoreQuerySnapshot(
+            docs: [
+              makeEvent('evt-3', caseId: 'evt-1', ts: t3),
+              makeEvent('evt-2', caseId: 'evt-1', ts: t2),
+              makeEvent('evt-1', caseId: 'evt-1', ts: t1),
+            ],
+            isFromCache: false,
+          ),
+        );
+        casesCtrl.add(
+          RawFirestoreQuerySnapshot(
+            docs: [
+              caseDoc(
+                caseId: 'evt-1',
+                eventId: 'evt-1',
+                studentUid: 'student-a',
+                status: 'acknowledged',
+                repeatCount: 3,
+              ),
+            ],
+            isFromCache: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Still exactly 1 active emergency card; repeat events must NOT inflate Emergency Alert count to 3
+        expect(find.text('View Emergency Details'), findsOneWidget);
+        final emergencyHeader = tester.widget<SectionHeader>(
+          find.widgetWithText(SectionHeader, 'Emergency Alert'),
+        );
+        expect(emergencyHeader.count, 1);
+
+        // 3. Parent resolves case 'evt-1': all 3 events remain in emergency_events,
+        //    but NO active alert or stale legacy alert may remain on Parent Home.
+        casesCtrl.add(
+          RawFirestoreQuerySnapshot(
+            docs: [
+              caseDoc(
+                caseId: 'evt-1',
+                eventId: 'evt-1',
+                studentUid: 'student-a',
+                status: 'resolved',
+                repeatCount: 3,
+              ),
+            ],
+            isFromCache: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('View Emergency Details'), findsNothing);
+        expect(
+          find.text('No active emergency alerts for Vivo Student.'),
+          findsOneWidget,
+        );
+
+        // 4. Legitimate unmatched legacy event (no caseId, no matching case)
+        //    still surfaces as an active legacy alert and is NOT swallowed by resolved case 'evt-1'.
+        eventsCtrl.add(
+          RawFirestoreQuerySnapshot(
+            docs: [
+              makeEvent('evt-legacy-unmatched', ts: t3),
+              makeEvent('evt-3', caseId: 'evt-1', ts: t3),
+              makeEvent('evt-2', caseId: 'evt-1', ts: t2),
+              makeEvent('evt-1', caseId: 'evt-1', ts: t1),
+            ],
+            isFromCache: false,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text('No active emergency alerts for Vivo Student.'),
+          findsNothing,
+        );
       },
     );
   });

@@ -24,6 +24,14 @@ service cloud.firestore {
              && (request.auth.uid in get(/databases/$(database)/documents/students/$(studentUid)).data.get('activeParentUids', []));
     }
 
+    function isActiveStudentOf(parentUid) {
+      return isAuthenticated()
+             && exists(/databases/$(database)/documents/account_links/$( 'link_' + request.auth.uid + '_' + parentUid ))
+             && get(/databases/$(database)/documents/account_links/$( 'link_' + request.auth.uid + '_' + parentUid )).data.studentUid == request.auth.uid
+             && get(/databases/$(database)/documents/account_links/$( 'link_' + request.auth.uid + '_' + parentUid )).data.parentUid == parentUid
+             && get(/databases/$(database)/documents/account_links/$( 'link_' + request.auth.uid + '_' + parentUid )).data.status == 'active';
+    }
+
     // Returns true when v is a non-empty string no longer than maxLen.
     function isNonEmptyString(v, maxLen) {
       return v is string && v.size() > 0 && v.size() <= maxLen;
@@ -158,6 +166,81 @@ service cloud.firestore {
                           && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.status == 'resolved')
                       )
                     ) || (
+                      // 3.5. Student owner atomically removes exactly 1 emergency case lock ID (WHEN NO ACTIVE PARENT LINK EXISTS).
+                      isOwner(studentUid)
+                      && resource.data.get('activeParentUids', []).size() == 0
+                      && request.resource.data.get('activeParentUids', []).size() == 0
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeEmergencyCaseIds', 'updatedAt'])
+                      && resource.data.get('activeEmergencyCaseIds', []).hasAll(request.resource.data.activeEmergencyCaseIds)
+                      && resource.data.get('activeEmergencyCaseIds', []).size() == request.resource.data.activeEmergencyCaseIds.size() + 1
+                      && (
+                        (resource.data.activeEmergencyCaseIds.size() == 1
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 2
+                          && !(resource.data.activeEmergencyCaseIds[0] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[0])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 2
+                          && !(resource.data.activeEmergencyCaseIds[1] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[1])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 3
+                          && !(resource.data.activeEmergencyCaseIds[2] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[2])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 4
+                          && !(resource.data.activeEmergencyCaseIds[3] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[3])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 5
+                          && !(resource.data.activeEmergencyCaseIds[4] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[4])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 6
+                          && !(resource.data.activeEmergencyCaseIds[5] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[5])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 7
+                          && !(resource.data.activeEmergencyCaseIds[6] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[6])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 8
+                          && !(resource.data.activeEmergencyCaseIds[7] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[7])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 9
+                          && !(resource.data.activeEmergencyCaseIds[8] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[8])).data.resolvedByStudentUid == request.auth.uid)
+                        || (resource.data.activeEmergencyCaseIds.size() >= 10
+                          && !(resource.data.activeEmergencyCaseIds[9] in request.resource.data.activeEmergencyCaseIds)
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.studentUid == studentUid
+                          && get(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.status != 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.status == 'resolved'
+                          && getAfter(/databases/$(database)/documents/emergency_cases/$(resource.data.activeEmergencyCaseIds[9])).data.resolvedByStudentUid == request.auth.uid)
+                      )
+                    ) || (
                       // 4. Student approves an incoming QR Parent link request.
                       // Positional array integrity proof:
                       //   Every element of OLD array is preserved at the same index position.
@@ -203,6 +286,75 @@ service cloud.firestore {
                          == request.resource.data.activeParentUids[
                               request.resource.data.activeParentUids.size() - 1
                             ]
+                    ) || (
+                      // 5. Student or Linked Parent Unlinks Active Connection (Atomic WriteBatch)
+                      (isOwner(studentUid) || isActiveParentOf(studentUid))
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeParentUids', 'updatedAt'])
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.get('activeEmergencyCaseIds', []) == resource.data.get('activeEmergencyCaseIds', [])
+                      && resource.data.get('activeParentUids', []).hasAll(request.resource.data.activeParentUids)
+                      && resource.data.get('activeParentUids', []).size() == request.resource.data.activeParentUids.size() + 1
+                      && (request.resource.data.activeParentUids.size() > 0
+                          || (resource.data.get('activeEmergencyCaseIds', []).size() == 0
+                              && resource.data.get('pendingEmergencyEventIds', []).size() == 0))
+                      && (
+                        (resource.data.activeParentUids.size() >= 1
+                          && !(resource.data.activeParentUids[0] in request.resource.data.activeParentUids)
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[0]
+                             )).data.status == 'unlinked'
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[0]
+                             )).data.unlinkedByUid == request.auth.uid
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[0]
+                             )).data.unlinkedAt == request.time)
+                        || (resource.data.activeParentUids.size() >= 2
+                          && !(resource.data.activeParentUids[1] in request.resource.data.activeParentUids)
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[1]
+                             )).data.status == 'unlinked'
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[1]
+                             )).data.unlinkedByUid == request.auth.uid
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[1]
+                             )).data.unlinkedAt == request.time)
+                        || (resource.data.activeParentUids.size() >= 3
+                          && !(resource.data.activeParentUids[2] in request.resource.data.activeParentUids)
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[2]
+                             )).data.status == 'unlinked'
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[2]
+                             )).data.unlinkedByUid == request.auth.uid
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[2]
+                             )).data.unlinkedAt == request.time)
+                        || (resource.data.activeParentUids.size() >= 4
+                          && !(resource.data.activeParentUids[3] in request.resource.data.activeParentUids)
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[3]
+                             )).data.status == 'unlinked'
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[3]
+                             )).data.unlinkedByUid == request.auth.uid
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[3]
+                             )).data.unlinkedAt == request.time)
+                        || (resource.data.activeParentUids.size() >= 5
+                          && !(resource.data.activeParentUids[4] in request.resource.data.activeParentUids)
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[4]
+                             )).data.status == 'unlinked'
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[4]
+                             )).data.unlinkedByUid == request.auth.uid
+                          && getAfter(/databases/$(database)/documents/account_links/$(
+                               'link_' + studentUid + '_' + resource.data.activeParentUids[4]
+                             )).data.unlinkedAt == request.time)
+                      )
                     );
     }
 
@@ -210,7 +362,7 @@ service cloud.firestore {
     // `parents/{parentUid}`
     // -------------------------------------------------------------------------
     match /parents/{parentUid} {
-      allow get: if isOwner(parentUid);
+      allow get: if isOwner(parentUid) || isActiveStudentOf(parentUid);
 
       allow create: if isOwner(parentUid)
                     && request.resource.data.parentUid == parentUid
@@ -295,7 +447,7 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time
         && request.resource.data.expiresAt is timestamp
         && request.resource.data.expiresAt > request.time
-        && request.resource.data.expiresAt <= request.time + duration.value(24, 'h')
+        && request.resource.data.expiresAt <= request.time + duration.value(10, 'm')
         && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == null)
         && (!('rejectedAt' in request.resource.data) || request.resource.data.rejectedAt == null)
         && (!('unlinkedAt' in request.resource.data) || request.resource.data.unlinkedAt == null)
@@ -378,7 +530,7 @@ service cloud.firestore {
                       && request.resource.data.updatedAt == request.time
                       && request.resource.data.expiresAt is timestamp
                       && request.resource.data.expiresAt > request.time
-                      && request.resource.data.expiresAt <= request.time + duration.value(24, 'h')
+                      && request.resource.data.expiresAt <= request.time + duration.value(10, 'm')
                       && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == null)
                       && request.resource.data.get('rejectedAt', null) == resource.data.get('rejectedAt', null)
                       && (!('unlinkedAt' in request.resource.data) || request.resource.data.unlinkedAt == null)
@@ -388,6 +540,57 @@ service cloud.firestore {
                            'parentFullName', 'parentRelationship', 'studentFullName',
                            'approvedAt', 'rejectedAt', 'unlinkedAt', 'unlinkedByUid'
                          ])
+                    ) || (
+                      // 3.5. Parent Relink Retry after unlinked
+                      isAuthenticated()
+                      && resource.data.parentUid == request.auth.uid
+                      && resource.data.status == 'unlinked'
+                      && request.resource.data.pairId == resource.data.pairId
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.parentUid == resource.data.parentUid
+                      && exists(/databases/$(database)/documents/students/$(resource.data.studentUid))
+                      && get(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeParentUids', []).size() < 5
+                      && !(resource.data.parentUid in get(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeParentUids', []))
+                      && request.resource.data.attemptId is string
+                      && request.resource.data.attemptId.size() == 32
+                      && request.resource.data.attemptId != resource.data.attemptId
+                      && request.resource.data.status == 'pending'
+                      && request.resource.data.requestedAt == request.time
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.expiresAt is timestamp
+                      && request.resource.data.expiresAt > request.time
+                      && request.resource.data.expiresAt <= request.time + duration.value(10, 'm')
+                      && request.resource.data.get('approvedAt', null) == resource.data.get('approvedAt', null)
+                      && request.resource.data.get('rejectedAt', null) == resource.data.get('rejectedAt', null)
+                      && request.resource.data.get('unlinkedAt', null) == resource.data.get('unlinkedAt', null)
+                      && request.resource.data.get('unlinkedByUid', null) == resource.data.get('unlinkedByUid', null)
+                      && request.resource.data.get('parentFullName', null) == resource.data.get('parentFullName', null)
+                      && request.resource.data.get('parentRelationship', null) == resource.data.get('parentRelationship', null)
+                      && request.resource.data.get('studentFullName', null) == resource.data.get('studentFullName', null)
+                      && request.resource.data.keys().hasOnly([
+                           'pairId', 'studentUid', 'parentUid', 'status', 'attemptId',
+                           'requestedAt', 'expiresAt', 'updatedAt',
+                           'parentFullName', 'parentRelationship', 'studentFullName',
+                           'approvedAt', 'rejectedAt', 'unlinkedAt', 'unlinkedByUid'
+                         ])
+                    ) || (
+                      // 4. Student or Linked Parent Unlinks Active Connection (Atomic WriteBatch)
+                      isAuthenticated()
+                      && (resource.data.studentUid == request.auth.uid || resource.data.parentUid == request.auth.uid)
+                      && request.resource.data.pairId == resource.data.pairId
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.parentUid == resource.data.parentUid
+                      && request.resource.data.attemptId == resource.data.attemptId
+                      && request.resource.data.expiresAt == resource.data.expiresAt
+                      && request.resource.data.requestedAt == resource.data.requestedAt
+                      && resource.data.status == 'active'
+                      && request.resource.data.status == 'unlinked'
+                      && request.resource.data.unlinkedAt == request.time
+                      && request.resource.data.unlinkedByUid == request.auth.uid
+                      && request.resource.data.updatedAt == request.time
+                      && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['status', 'unlinkedAt', 'unlinkedByUid', 'updatedAt'])
+                      && !(resource.data.parentUid in getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.activeParentUids)
                     );
 
       allow delete: if false;
@@ -397,7 +600,11 @@ service cloud.firestore {
     // `trips/{tripId}`
     // -------------------------------------------------------------------------
     match /trips/{tripId} {
-      allow read: if isOwner(resource.data.userId)
+      allow get: if (resource == null && isAuthenticated())
+                 || isOwner(resource.data.userId)
+                 || isActiveParentOf(resource.data.userId);
+
+      allow list: if isOwner(resource.data.userId)
                   || isActiveParentOf(resource.data.userId);
 
       allow create: if isAuthenticated()
@@ -418,7 +625,7 @@ service cloud.firestore {
                     && request.resource.data.estimatedTravelMinutes > 0
                     && request.resource.data.startedAt is timestamp
                     && request.resource.data.status in [
-                      'active', 'timeout_warning', 'arrived', 'expired', 'Trip Extended', 'cancelled'
+                      'active', 'timeout_warning', 'arrived', 'expired', 'Trip Extended', 'cancelled', 'help_requested'
                     ]
                     && (!('expectedArrivalAt' in request.resource.data)
                         || request.resource.data.expectedArrivalAt is timestamp)
@@ -445,7 +652,7 @@ service cloud.firestore {
                     && request.resource.data.destination == resource.data.destination
                     && request.resource.data.startedAt == resource.data.startedAt
                     && request.resource.data.status in [
-                      'active', 'timeout_warning', 'arrived', 'expired', 'Trip Extended', 'cancelled'
+                      'active', 'timeout_warning', 'arrived', 'expired', 'Trip Extended', 'cancelled', 'help_requested'
                     ]
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                       'estimatedTravelMinutes', 'expectedArrivalAt', 'completedAt',
@@ -477,29 +684,257 @@ service cloud.firestore {
     // `emergency_events/{eventId}`
     // -------------------------------------------------------------------------
     match /emergency_events/{eventId} {
-      allow read: if isOwner(resource.data.userId)
+      allow get: if (resource == null && isAuthenticated())
+                 || isOwner(resource.data.userId)
+                 || isActiveParentOf(resource.data.userId);
+
+      allow list: if isOwner(resource.data.userId)
                   || isActiveParentOf(resource.data.userId);
 
       allow create: if isAuthenticated()
                     && request.resource.data.userId == request.auth.uid
                     && request.resource.data.keys().hasOnly([
                       'userId', 'tripId', 'emergencyType', 'triggeredAt',
-                      'status', 'latitude', 'longitude'
+                      'status', 'latitude', 'longitude', 'caseId'
                     ])
                     && request.resource.data.userId is string
                     && request.resource.data.tripId is string
                     && request.resource.data.emergencyType in ['SOS', 'TIMEOUT_ESCALATION']
                     && request.resource.data.triggeredAt is timestamp
                     && request.resource.data.status == 'active'
+                    && (!('caseId' in request.resource.data)
+                        || isNonEmptyString(request.resource.data.caseId, 128))
                     && (!('latitude' in request.resource.data)
                         || isNumericInRange(request.resource.data.latitude, -90.0, 90.0))
                     && (!('longitude' in request.resource.data)
                         || isNumericInRange(request.resource.data.longitude, -180.0, 180.0))
-                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.studentUid == request.auth.uid
-                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.eventId == eventId
-                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.status == 'new'
-                    && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.tripId == request.resource.data.tripId
-                    && getAfter(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.hasAll([eventId]);
+                    && (
+                      // 1. First-time SOS: Creates matching new case doc where caseId == eventId
+                      (
+                        getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.studentUid == request.auth.uid
+                        && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.eventId == eventId
+                        && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.status == 'new'
+                        && getAfter(/databases/$(database)/documents/emergency_cases/$(eventId)).data.tripId == request.resource.data.tripId
+                        && getAfter(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.hasAll([eventId])
+                        && (!('caseId' in request.resource.data) || request.resource.data.caseId == eventId)
+                      )
+                      ||
+                      // 2. Repeat SOS: Updates existing active unresolved case doc where lastEventId == eventId
+                      (
+                        get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() > 0
+                        && (
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 1
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[0]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[0]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[0]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[0]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[0]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[0])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 2
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[1]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[1]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[1]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[1]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[1]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[1])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 3
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[2]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[2]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[2]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[2]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[2]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[2])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 4
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[3]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[3]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[3]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[3]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[3]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[3])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 5
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[4]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[4]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[4]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[4]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[4]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[4])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 6
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[5]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[5]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[5]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[5]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[5]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[5])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 7
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[6]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[6]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[6]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[6]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[6]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[6])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 8
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[7]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[7]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[7]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[7]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[7]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[7])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 9
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[8]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[8]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[8]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[8]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[8]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[8])
+                          )
+                          ||
+                          (
+                            get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds.size() >= 10
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[9]
+                               )).data.lastEventId == eventId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[9]
+                               )).data.studentUid == request.auth.uid
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[9]
+                               )).data.status in ['new', 'seen', 'acknowledged']
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[9]
+                               )).data.tripId == request.resource.data.tripId
+                            && getAfter(/databases/$(database)/documents/emergency_cases/$(
+                                 get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[9]
+                               )).data.emergencyType == request.resource.data.emergencyType
+                            && (!('caseId' in request.resource.data)
+                                || request.resource.data.caseId == get(/databases/$(database)/documents/students/$(request.auth.uid)).data.activeEmergencyCaseIds[9])
+                          )
+                        )
+                      )
+                    );
 
       allow update, delete: if false;
     }
@@ -508,7 +943,8 @@ service cloud.firestore {
     // `emergency_cases/{caseId}`
     // -------------------------------------------------------------------------
     match /emergency_cases/{caseId} {
-      allow read: if isOwner(resource.data.studentUid)
+      allow read: if (resource == null && isAuthenticated())
+                  || isOwner(resource.data.studentUid)
                   || isActiveParentOf(resource.data.studentUid);
 
       allow create: if isAuthenticated()
@@ -516,8 +952,9 @@ service cloud.firestore {
                     && request.resource.data.eventId == caseId
                     && request.resource.data.status == 'new'
                     && request.resource.data.keys().hasOnly([
-                      'eventId', 'studentUid', 'tripId', 'emergencyType',
+                      'eventId', 'caseId', 'studentUid', 'tripId', 'emergencyType',
                       'triggeredAt', 'status', 'createdAt', 'updatedAt',
+                      'repeatCount', 'lastEventId',
                       'latitude', 'longitude'
                     ])
                     && request.resource.data.eventId is string
@@ -527,6 +964,12 @@ service cloud.firestore {
                     && request.resource.data.triggeredAt is timestamp
                     && request.resource.data.createdAt is timestamp
                     && request.resource.data.updatedAt is timestamp
+                    && (!('caseId' in request.resource.data)
+                        || isNonEmptyString(request.resource.data.caseId, 128))
+                    && (!('repeatCount' in request.resource.data)
+                        || (request.resource.data.repeatCount is int && request.resource.data.repeatCount > 0))
+                    && (!('lastEventId' in request.resource.data)
+                        || isNonEmptyString(request.resource.data.lastEventId, 128))
                     && (!('latitude' in request.resource.data)
                         || isNumericInRange(request.resource.data.latitude, -90.0, 90.0))
                     && (!('longitude' in request.resource.data)
@@ -564,6 +1007,44 @@ service cloud.firestore {
                         && request.resource.data.updatedAt is timestamp
                         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedByParentUid', 'updatedAt'])
                         && !(caseId in getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeEmergencyCaseIds', [])))
+                    ) || (
+                      // 1.5. Student owner updates repeat-event metadata on an active unresolved emergency case.
+                      isOwner(resource.data.studentUid)
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.eventId == resource.data.eventId
+                      && request.resource.data.emergencyType == resource.data.emergencyType
+                      && request.resource.data.status == resource.data.status
+                      && resource.data.status in ['new', 'seen', 'acknowledged']
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                        'updatedAt', 'lastRepeatedAt', 'repeatCount', 'lastEventId',
+                        'latitude', 'longitude'
+                      ])
+                      && request.resource.data.updatedAt is timestamp
+                      && (!('lastRepeatedAt' in request.resource.data.diff(resource.data).affectedKeys())
+                          || request.resource.data.lastRepeatedAt is timestamp)
+                      && (!('repeatCount' in request.resource.data.diff(resource.data).affectedKeys())
+                          || (request.resource.data.repeatCount is int && request.resource.data.repeatCount > 0))
+                      && (!('lastEventId' in request.resource.data.diff(resource.data).affectedKeys())
+                          || isNonEmptyString(request.resource.data.lastEventId, 128))
+                      && (!('latitude' in request.resource.data.diff(resource.data).affectedKeys())
+                          || isNumericInRange(request.resource.data.latitude, -90.0, 90.0))
+                      && (!('longitude' in request.resource.data.diff(resource.data).affectedKeys())
+                          || isNumericInRange(request.resource.data.longitude, -180.0, 180.0))
+                    ) || (
+                      // 2. Student Self-Resolution (WHEN NO ACTIVE PARENT LINK EXISTS)
+                      isOwner(resource.data.studentUid)
+                      && request.resource.data.studentUid == resource.data.studentUid
+                      && request.resource.data.eventId == resource.data.eventId
+                      && exists(/databases/$(database)/documents/students/$(resource.data.studentUid))
+                      && get(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeParentUids', []).size() == 0
+                      && getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeParentUids', []).size() == 0
+                      && resource.data.status in ['new', 'seen', 'acknowledged']
+                      && request.resource.data.status == 'resolved'
+                      && request.resource.data.resolvedByStudentUid == request.auth.uid
+                      && request.resource.data.resolvedAt is timestamp
+                      && request.resource.data.updatedAt is timestamp
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedAt', 'resolvedByStudentUid', 'updatedAt'])
+                      && !(caseId in getAfter(/databases/$(database)/documents/students/$(resource.data.studentUid)).data.get('activeEmergencyCaseIds', []))
                     );
 
       allow delete: if false;

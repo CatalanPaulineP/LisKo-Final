@@ -12,6 +12,7 @@
 // - Existing unresolved locks are preserved; resolving one emergency does
 //   not unlock another unresolved emergency.
 // ==============================================================================
+import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -120,7 +121,7 @@ void main() {
       expect(fb.payloads.first['eventId'], eventId);
 
       // Local lock persisted with the same id, and only that id.
-      final ids = await storage.readEmergencyTripLockCaseIds();
+      final ids = await storage.readEmergencyTripLockCaseIds(studentUid: 'test_student_uid');
       expect(ids, isNotNull);
       expect(ids, [
         eventId,
@@ -159,7 +160,7 @@ void main() {
       reason: 'malformed receipt must fail the recording',
     );
 
-    final ids = await storage.readEmergencyTripLockCaseIds();
+    final ids = await storage.readEmergencyTripLockCaseIds(studentUid: 'test_student_uid');
     expect(ids, [
       eventId,
     ], reason: 'lock must survive a failed Firestore recording');
@@ -195,7 +196,7 @@ void main() {
         );
       }
 
-      final ids = await storage.readEmergencyTripLockCaseIds();
+      final ids = await storage.readEmergencyTripLockCaseIds(studentUid: 'test_student_uid');
       expect(ids, [
         eventId,
       ], reason: 'same execution id must not duplicate lock entries');
@@ -255,7 +256,7 @@ void main() {
         reason: 'no request means no recording attempt',
       );
 
-      final ids = await storage.readEmergencyTripLockCaseIds();
+      final ids = await storage.readEmergencyTripLockCaseIds(studentUid: 'test_student_uid');
       expect(
         ids,
         isNull,
@@ -294,7 +295,7 @@ void main() {
 
       // The dashboard's resume path reads cachedState() — this is that read.
       final service = StudentEmergencyLockService(storage: storage);
-      final state = await service.cachedState();
+      final state = await service.cachedState(studentUid: 'test_student_uid');
 
       expect(state.isLocked, isTrue);
       expect(state.fromCache, isTrue);
@@ -321,7 +322,7 @@ void main() {
 
       expect(result.eventId, startsWith('evt_'));
 
-      final cached = await service.cachedState();
+      final cached = await service.cachedState(studentUid: 'test_student_uid');
       expect(cached.isLocked, isTrue);
       expect(cached.lockingCaseIds, contains(result.eventId));
     },
@@ -373,10 +374,10 @@ void main() {
       expect(result.recordingStatus, ManualSosRecordingStatus.recorded);
       expect(result.receipt?.caseId, stableCaseId);
 
-      final activeCaseId = await storage.readActiveEmergencyCaseId();
+      final activeCaseId = await storage.readActiveEmergencyCaseId(studentUid: 'test_student_uid');
       expect(activeCaseId, stableCaseId);
 
-      final cached = await service.cachedState();
+      final cached = await service.cachedState(studentUid: 'test_student_uid');
       expect(cached.isLocked, isTrue);
       expect(cached.lockingCaseIds, contains(stableCaseId));
       expect(cached.lockingCaseIds.where((id) => id == stableCaseId).length, 1);
@@ -403,7 +404,7 @@ void main() {
       expect(result.eventId, startsWith('evt_'));
 
       // Even though network recording failed, local lock was persisted before network call
-      final cached = await service.cachedState();
+      final cached = await service.cachedState(studentUid: 'test_student_uid');
       expect(cached.isLocked, isTrue);
       expect(cached.lockingCaseIds, contains(result.eventId));
     },
@@ -437,8 +438,8 @@ void main() {
       final service = StudentEmergencyLockService(storage: storage);
 
       const initialOfflineEventId = 'evt_offline_initial_111';
-      await service.addLocalLockCaseId(initialOfflineEventId);
-      await storage.saveActiveEmergencyCaseId(initialOfflineEventId);
+      await service.addLocalLockCaseId(initialOfflineEventId, studentUid: 'test_student_uid');
+      await storage.saveActiveEmergencyCaseId(initialOfflineEventId, studentUid: 'test_student_uid');
 
       // Reconnection occurs: backend receives request and reuses/returns authoritative caseId
       const backendCaseId = 'evt_offline_initial_111';
@@ -464,10 +465,10 @@ void main() {
       expect(result.recordingStatus, ManualSosRecordingStatus.recorded);
       expect(result.receipt?.caseId, backendCaseId);
 
-      final activeCaseId = await storage.readActiveEmergencyCaseId();
+      final activeCaseId = await storage.readActiveEmergencyCaseId(studentUid: 'test_student_uid');
       expect(activeCaseId, backendCaseId);
 
-      final cached = await service.cachedState();
+      final cached = await service.cachedState(studentUid: 'test_student_uid');
       expect(cached.isLocked, isTrue);
       expect(cached.lockingCaseIds, contains(backendCaseId));
     },
@@ -602,6 +603,257 @@ void main() {
         );
         expect(state.isLocked, isTrue);
         expect(state.lockingCaseIds, contains('active_server_lock_id'));
+      },
+    );
+  });
+
+  group('First-SOS in-flight lock race & resolved-message guard', () {
+    tearDown(() {
+      StudentEmergencyLockService.resetInFlightCaseIdsForTesting();
+    });
+
+    test(
+      'A & B. First SOS in-flight stays locked without flicker and transitions seamlessly on Firestore commit',
+      () async {
+        const uid = 'student_race_ab';
+        const eventId = 'evt_first_sos_inflight';
+        SharedPreferences.setMockInitialValues({});
+
+        final casesCtrl = StreamController<EmergencyCaseFeed>.broadcast();
+        final activeIdsCtrl = StreamController<ActiveLockIdsFeed>.broadcast();
+        addTearDown(() async {
+          await casesCtrl.close();
+          await activeIdsCtrl.close();
+        });
+
+        final service = StudentEmergencyLockService(
+          caseListProvider: (_) => casesCtrl.stream,
+          activeLockIdsProvider: (_) => activeIdsCtrl.stream,
+        );
+
+        final emissions = <StudentEmergencyLockState>[];
+        final sub = service.watchLock(studentUid: uid).listen(emissions.add);
+        addTearDown(sub.cancel);
+
+        // Pre-SOS baseline: authoritative empty server state
+        casesCtrl.add(
+          const EmergencyCaseFeed(cases: [], isAuthoritative: true),
+        );
+        activeIdsCtrl.add(
+          const ActiveLockIdsFeed(
+            activeCaseIds: [],
+            studentDocExists: true,
+            isAuthoritative: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(emissions.last.isLocked, isFalse);
+
+        // A. SOS triggered: mark in-flight + add local lock BEFORE Firestore commit
+        await service.markEmergencyRecordingInFlight(eventId, studentUid: uid);
+        await service.addLocalLockCaseId(eventId, studentUid: uid);
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        // Lock MUST engage and remain true despite pre-commit authoritative empty snapshots
+        expect(emissions.last.isLocked, isTrue);
+        expect(emissions.last.lockingCaseIds, contains(eventId));
+        final inFlightState = emissions.last;
+
+        // Re-emit pre-commit authoritative empty snapshots while still in-flight
+        casesCtrl.add(
+          const EmergencyCaseFeed(cases: [], isAuthoritative: true),
+        );
+        activeIdsCtrl.add(
+          const ActiveLockIdsFeed(
+            activeCaseIds: [],
+            studentDocExists: true,
+            isAuthoritative: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(emissions.last.isLocked, isTrue);
+        expect(
+          shouldShowEmergencyResolvedNotice(
+            previous: inFlightState,
+            next: emissions.last,
+            tripActive: false,
+          ),
+          isFalse,
+        );
+
+        // B. Firestore transaction commits: case appears with status='new'
+        casesCtrl.add(
+          const EmergencyCaseFeed(
+            cases: [EmergencyCaseView(caseId: eventId, status: 'new')],
+            isAuthoritative: true,
+          ),
+        );
+        activeIdsCtrl.add(
+          const ActiveLockIdsFeed(
+            activeCaseIds: [eventId],
+            studentDocExists: true,
+            isAuthoritative: true,
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        // Still locked with zero flicker; in-flight marker automatically reconciled
+        expect(emissions.last.isLocked, isTrue);
+        expect(emissions.last.primaryActiveCase?.status, 'new');
+        expect(StudentEmergencyLockService.inFlightCaseIdsFor(uid), isEmpty);
+
+        // Verify NO unlock occurred between in-flight engagement and server commit
+        final postTriggerStates = emissions.skip(1).toList();
+        expect(postTriggerStates.every((s) => s.isLocked), isTrue);
+      },
+    );
+
+    test(
+      'C. Genuine Parent resolution unlocks Student and permits resolved notice',
+      () {
+        final locked = evaluateStudentEmergencyLock(
+          cases: const [EmergencyCaseView(caseId: 'case_1', status: 'acknowledged')],
+          activeLockCaseIds: const ['case_1'],
+          localLockCaseIds: const ['case_1'],
+          isAuthoritativeServerRead: true,
+        );
+        final resolved = evaluateStudentEmergencyLock(
+          cases: const [EmergencyCaseView(caseId: 'case_1', status: 'resolved')],
+          activeLockCaseIds: const [],
+          localLockCaseIds: const ['case_1'],
+          isAuthoritativeServerRead: true,
+        );
+
+        expect(locked.isLocked, isTrue);
+        expect(resolved.isLocked, isFalse);
+        expect(resolved.resolvedCaseIds, contains('case_1'));
+        expect(
+          shouldShowEmergencyResolvedNotice(
+            previous: locked,
+            next: resolved,
+            tripActive: false,
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'D. Failed SOS clears in-flight marker, purges orphan local lock safely, and never shows resolved notice',
+      () async {
+        const uid = 'student_race_d';
+        const failedEventId = 'evt_failed_sos';
+        SharedPreferences.setMockInitialValues({});
+
+        final service = StudentEmergencyLockService();
+        await service.markEmergencyRecordingInFlight(failedEventId, studentUid: uid);
+        await service.addLocalLockCaseId(failedEventId, studentUid: uid);
+
+        // During in-flight: protected
+        final whileInFlight = evaluateStudentEmergencyLock(
+          cases: const [],
+          activeLockCaseIds: const [],
+          localLockCaseIds: const [failedEventId],
+          inFlightCaseIds: StudentEmergencyLockService.inFlightCaseIdsFor(uid),
+          isAuthoritativeServerRead: true,
+        );
+        expect(whileInFlight.isLocked, isTrue);
+
+        // Transaction fails -> clear in-flight marker
+        await service.clearEmergencyRecordingInFlight(failedEventId, studentUid: uid);
+
+        // Authoritative empty server read purges orphan without triggering resolved notice
+        final afterFailureCleanup = evaluateStudentEmergencyLock(
+          cases: const [],
+          activeLockCaseIds: const [],
+          localLockCaseIds: const [failedEventId],
+          inFlightCaseIds: StudentEmergencyLockService.inFlightCaseIdsFor(uid),
+          isAuthoritativeServerRead: true,
+        );
+        expect(afterFailureCleanup.isLocked, isFalse);
+        expect(afterFailureCleanup.lockingCaseIds, isEmpty);
+        expect(
+          shouldShowEmergencyResolvedNotice(
+            previous: whileInFlight,
+            next: afterFailureCleanup,
+            tripActive: false,
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'E. Multiple active cases: resolving one keeps Student locked and suppresses resolved notice until all are resolved',
+      () {
+        final bothActive = evaluateStudentEmergencyLock(
+          cases: const [
+            EmergencyCaseView(caseId: 'case_1', status: 'new'),
+            EmergencyCaseView(caseId: 'case_2', status: 'seen'),
+          ],
+          activeLockCaseIds: const ['case_1', 'case_2'],
+          localLockCaseIds: const ['case_1', 'case_2'],
+          isAuthoritativeServerRead: true,
+        );
+        final oneResolved = evaluateStudentEmergencyLock(
+          cases: const [
+            EmergencyCaseView(caseId: 'case_1', status: 'resolved'),
+            EmergencyCaseView(caseId: 'case_2', status: 'seen'),
+          ],
+          activeLockCaseIds: const ['case_2'],
+          localLockCaseIds: const ['case_1', 'case_2'],
+          isAuthoritativeServerRead: true,
+        );
+        final allResolved = evaluateStudentEmergencyLock(
+          cases: const [
+            EmergencyCaseView(caseId: 'case_1', status: 'resolved'),
+            EmergencyCaseView(caseId: 'case_2', status: 'resolved'),
+          ],
+          activeLockCaseIds: const [],
+          localLockCaseIds: const ['case_2'],
+          isAuthoritativeServerRead: true,
+        );
+
+        expect(oneResolved.isLocked, isTrue);
+        expect(oneResolved.lockingCaseIds, equals(['case_2']));
+        expect(
+          shouldShowEmergencyResolvedNotice(
+            previous: bothActive,
+            next: oneResolved,
+            tripActive: false,
+          ),
+          isFalse,
+        );
+
+        expect(allResolved.isLocked, isFalse);
+        expect(
+          shouldShowEmergencyResolvedNotice(
+            previous: oneResolved,
+            next: allResolved,
+            tripActive: false,
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'F. App restart restores persisted lock immediately via cachedState before network snapshots arrive',
+      () async {
+        const uid = 'student_race_f';
+        SharedPreferences.setMockInitialValues({});
+
+        final firstSession = StudentEmergencyLockService();
+        await firstSession.addLocalLockCaseId('case_persisted_1', studentUid: uid);
+
+        // Simulate cold start with fresh service instance
+        final coldStartService = StudentEmergencyLockService();
+        final restored = await coldStartService.cachedState(studentUid: uid);
+
+        expect(restored.isLocked, isTrue);
+        expect(restored.fromCache, isTrue);
+        expect(restored.lockingCaseIds, equals(['case_persisted_1']));
       },
     );
   });

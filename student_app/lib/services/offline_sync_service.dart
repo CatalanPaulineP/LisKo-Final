@@ -152,10 +152,13 @@ class OfflineSyncService {
   Directory? _rejectedDir;
   Directory? _emergencyQueueDir;
   Directory? _rejectedEmergencyDir;
+  Directory? _quarantineEmergencyDir;
   static final Set<String> _sharedInFlightSyncIds = {};
   static final Set<String> _sharedInFlightTripIds = {};
   static final Set<String> _sharedInFlightEmergencyIds = {};
   static Timer? _periodicDrainTimer;
+  @visibleForTesting
+  static Directory? testBaseDirOverride;
   bool _isInitialized = false;
 
   @visibleForTesting
@@ -207,6 +210,8 @@ class OfflineSyncService {
       Directory baseDir;
       if (customBaseDir != null) {
         baseDir = customBaseDir;
+      } else if (testBaseDirOverride != null) {
+        baseDir = testBaseDirOverride!;
       } else {
         try {
           baseDir = await getApplicationDocumentsDirectory();
@@ -222,6 +227,9 @@ class OfflineSyncService {
         ..createSync(recursive: true);
       _rejectedEmergencyDir = Directory(
         '${baseDir.path}/permanently_rejected_emergency',
+      )..createSync(recursive: true);
+      _quarantineEmergencyDir = Directory(
+        '${baseDir.path}/quarantined_emergency_events',
       )..createSync(recursive: true);
 
       // Crash recovery: Reset stale syncing items back to pending
@@ -297,11 +305,14 @@ class OfflineSyncService {
     }
     int purgedCount = 0;
     try {
-      final files = _queueDir!.listSync().whereType<File>().where(
-        (f) => f.path.endsWith('.json'),
-      );
+      final files = _queueDir!
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.json'))
+          .toList();
       for (final file in files) {
         try {
+          if (!await file.exists()) continue;
           final content = await file.readAsString();
           final json = jsonDecode(content) as Map<String, dynamic>;
           final itemTripId = (json['tripId'] as String? ?? '').trim();
@@ -316,6 +327,11 @@ class OfflineSyncService {
               'OfflineSyncService: Purged pending active queue item ${file.path} for trip $tripId',
             );
           }
+        } on FileSystemException catch (e) {
+          developer.log(
+            'File system error while purging queue file: ${file.path}',
+            error: e,
+          );
         } catch (e) {
           developer.log(
             'Failed to parse queue file for purge: ${file.path}',
@@ -430,12 +446,13 @@ class OfflineSyncService {
     String? studentUid,
   }) async {
     await initialize();
+    final trimmedUid = (studentUid ?? '').trim();
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final item = QueueEventItem(
       queueEventId: request.eventId,
       actionType: OfflineQueueActionType.emergencyEvent,
       tripId: request.tripId,
-      studentUid: studentUid ?? '',
+      studentUid: trimmedUid,
       clientReportedArrivalAtMs: nowMs,
       startedAtMs: 0,
       destination: '',
@@ -495,13 +512,69 @@ class OfflineSyncService {
     final items = await getPendingEmergencyItems();
     if (items.isEmpty) return;
 
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
     final fbService = firebaseService ?? FirebaseService();
+    final String? currentUid;
+    try {
+      currentUid = await fbService.ensureAnonymousAuth(
+        timeout: const Duration(seconds: 3),
+      );
+    } catch (e) {
+      developer.log(
+        'OfflineSyncService: Authentication unavailable during drainEmergencyQueue: $e',
+      );
+      return;
+    }
+
+    if (currentUid == null || currentUid.isEmpty) {
+      developer.log(
+        'OfflineSyncService: Current UID unavailable; skipping drainEmergencyQueue.',
+      );
+      return;
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
 
     for (final item in items) {
       final eventId = item.emergencyEventId ?? item.queueEventId;
       if (_sharedInFlightEmergencyIds.contains(eventId)) continue;
       if (nowMs < item.nextAttemptAtMs) continue;
+
+      final itemUid = item.studentUid.trim();
+
+      // Quarantine ONLY when currentUid is valid AND (itemUid is empty or mismatched)
+      if (itemUid.isEmpty || itemUid != currentUid) {
+        developer.log(
+          'OfflineSyncService: Quarantining emergency queue item $eventId (itemUid="$itemUid", currentUid="$currentUid").',
+        );
+        bool quarantineSaved = false;
+        try {
+          if (_quarantineEmergencyDir != null &&
+              await _quarantineEmergencyDir!.exists()) {
+            final quarantinePath =
+                '${_quarantineEmergencyDir!.path}/$eventId.json';
+            final quarantineFile = File(quarantinePath);
+            if (!await quarantineFile.exists()) {
+              await _writeQueueFile(quarantinePath, item);
+            }
+            if (await quarantineFile.exists()) {
+              quarantineSaved = true;
+            }
+          }
+        } catch (e) {
+          developer.log(
+            'OfflineSyncService: Quarantine write failed for $eventId: $e',
+          );
+        }
+
+        if (quarantineSaved) {
+          final activePath = '${_emergencyQueueDir!.path}/$eventId.json';
+          final activeFile = File(activePath);
+          if (await activeFile.exists()) {
+            await activeFile.delete();
+          }
+        }
+        continue;
+      }
 
       _sharedInFlightEmergencyIds.add(eventId);
       try {
@@ -530,10 +603,29 @@ class OfflineSyncService {
           final receipt = outcome.receipt;
           final lockCaseId = receipt?.caseId ?? eventId;
           const storage = LocalStorageService();
-          await storage.saveActiveEmergencyCaseId(lockCaseId);
-          await StudentEmergencyLockService(
-            storage: storage,
-          ).addLocalLockCaseId(lockCaseId);
+          await storage.saveActiveEmergencyCaseId(
+            lockCaseId,
+            studentUid: currentUid,
+          );
+          if (receipt?.status == 'resolved') {
+            final currentLocks = await storage.readEmergencyTripLockCaseIds(
+                  studentUid: currentUid,
+                ) ??
+                const <String>[];
+            final updatedLocks =
+                currentLocks
+                    .where((id) => id != lockCaseId && id != eventId)
+                    .toList();
+            await storage.saveEmergencyTripLock(
+              locked: updatedLocks.isNotEmpty,
+              caseIds: updatedLocks,
+              studentUid: currentUid,
+            );
+          } else {
+            await StudentEmergencyLockService(
+              storage: storage,
+            ).addLocalLockCaseId(lockCaseId, studentUid: currentUid);
+          }
           if (await file.exists()) await file.delete();
         } else {
           final errStr = outcome.error?.toString() ?? '';

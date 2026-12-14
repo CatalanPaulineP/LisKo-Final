@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:developer' as developer;
+import 'dart:math';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -395,6 +396,11 @@ class ParentUnlinkResult {
 ///   - `account_links.where('parentUid', isEqualTo: uid)`
 ///   - `students.where('activeParentUids', arrayContains: uid)`
 class ParentLinkingService {
+  static String generateAttemptId() {
+    final rand = Random.secure();
+    return List.generate(32, (_) => rand.nextInt(16).toRadixString(16)).join();
+  }
+
   ParentLinkingService()
     : _useTestStub = true,
       _resolveUidOverride = null,
@@ -496,7 +502,7 @@ class ParentLinkingService {
     return Map<String, dynamic>.from(result.data as Map);
   }
 
-  /// Unlinks an active Student connection via `unlinkParent`.
+  /// Unlinks an active Student connection via atomic direct WriteBatch.
   Future<ParentUnlinkResult> unlinkParent({
     required String pairId,
     Duration timeout = const Duration(seconds: 15),
@@ -518,6 +524,21 @@ class ParentLinkingService {
 
     _inFlightUnlinks.add(trimmedPairId);
     try {
+      if (_callFunctionOverride != null) {
+        final data = await _invokeCallable(
+          'unlinkParent',
+          <String, dynamic>{'pairId': trimmedPairId},
+          timeout,
+        );
+        return ParentUnlinkResult.success(
+          pairId: (data['pairId'] as String?) ?? trimmedPairId,
+          status: ParentLinkStatus.fromRaw(data['status']),
+          activeParentCount: data['activeParentCount'] is int
+              ? data['activeParentCount'] as int
+              : null,
+        );
+      }
+
       final uid = await _resolveUid();
       if (uid == null || uid.isEmpty) {
         return ParentUnlinkResult.failure(
@@ -526,45 +547,100 @@ class ParentLinkingService {
         );
       }
 
-      final data = await _invokeCallable(
-        'unlinkParent',
-        <String, dynamic>{'pairId': trimmedPairId},
-        timeout,
-      );
+      final linkDoc = await FirebaseFirestore.instance
+          .collection('account_links')
+          .doc(trimmedPairId)
+          .get()
+          .timeout(timeout);
 
-      final status = ParentLinkStatus.fromRaw(data['status']);
-      final count = data['activeParentCount'] is int
-          ? data['activeParentCount'] as int
-          : null;
+      if (!linkDoc.exists || linkDoc.data() == null) {
+        return ParentUnlinkResult.failure(
+          code: ParentLinkingErrorCode.notFound,
+          message: 'This connection is no longer active or has already been unlinked.',
+        );
+      }
+
+      final data = linkDoc.data()!;
+      final parentUid = (data['parentUid'] as String?)?.trim() ?? '';
+      final studentUid = (data['studentUid'] as String?)?.trim() ?? '';
+      final currentStatus = ParentLinkStatus.fromRaw(data['status']);
+
+      if (parentUid != uid && studentUid != uid) {
+        return ParentUnlinkResult.failure(
+          code: ParentLinkingErrorCode.permissionDenied,
+          message: 'You are not authorized to unlink this connection.',
+        );
+      }
+
+      if (currentStatus != ParentLinkStatus.active) {
+        return ParentUnlinkResult.failure(
+          code: ParentLinkingErrorCode.failedPrecondition,
+          message: 'This connection is no longer active or has already been unlinked.',
+        );
+      }
+
+      final studentDoc = await FirebaseFirestore.instance
+          .collection('students')
+          .doc(studentUid)
+          .get()
+          .timeout(timeout);
+
+      final studentData = studentDoc.data();
+      final currentActiveParents = studentData != null && studentData['activeParentUids'] is List
+          ? List<String>.from(studentData['activeParentUids'] as List)
+          : <String>[];
+      final nextActiveParents = currentActiveParents.where((id) => id != parentUid).toList();
+
+      final activeEmergencyCases = studentData != null && studentData['activeEmergencyCaseIds'] is List
+          ? List<String>.from(studentData['activeEmergencyCaseIds'] as List)
+          : <String>[];
+
+      if (nextActiveParents.isEmpty && activeEmergencyCases.isNotEmpty) {
+        return ParentUnlinkResult.failure(
+          code: ParentLinkingErrorCode.failedPrecondition,
+          message: 'Cannot unlink the last active parent while an emergency remains unresolved.',
+        );
+      }
+
+      final batch = FirebaseFirestore.instance.batch();
+      final linkRef = FirebaseFirestore.instance.collection('account_links').doc(trimmedPairId);
+      final studentRef = FirebaseFirestore.instance.collection('students').doc(studentUid);
+
+      batch.update(linkRef, {
+        'status': 'unlinked',
+        'unlinkedAt': FieldValue.serverTimestamp(),
+        'unlinkedByUid': uid,
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+
+      batch.update(studentRef, {
+        'activeParentUids': FieldValue.arrayRemove([parentUid]),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+
+      await batch.commit().timeout(timeout);
 
       return ParentUnlinkResult.success(
-        pairId: (data['pairId'] as String?) ?? trimmedPairId,
-        status: status,
-        activeParentCount: count,
+        pairId: trimmedPairId,
+        status: ParentLinkStatus.unlinked,
+        activeParentCount: nextActiveParents.length,
       );
     } on TimeoutException {
       return ParentUnlinkResult.failure(
         code: ParentLinkingErrorCode.timeout,
-        message:
-            'The request timed out. Refreshing your linked students before retrying.',
+        message: 'The request timed out. Refreshing your linked students before retrying.',
         wasTimeout: true,
       );
-    } on FirebaseFunctionsException catch (e) {
-      developer.log(
-        'ParentLinkingService.unlinkParent error: ${e.code} ${e.message}',
-      );
+    } on FirebaseException catch (e) {
       final mapped = _mapError(e, actionLabel: 'unlink this student');
       return ParentUnlinkResult.failure(
         code: mapped.code,
         message: mapped.message,
-        wasTimeout: mapped.code == ParentLinkingErrorCode.timeout,
       );
     } catch (e) {
-      developer.log('ParentLinkingService.unlinkParent error: $e');
       return ParentUnlinkResult.failure(
-        code: ParentLinkingErrorCode.unavailable,
-        message:
-            'Internet access is required to unlink this student. Please try again.',
+        code: ParentLinkingErrorCode.unknown,
+        message: 'Unable to unlink this student right now.',
       );
     } finally {
       _inFlightUnlinks.remove(trimmedPairId);
@@ -625,14 +701,14 @@ class ParentLinkingService {
             status: ParentLinkStatus.fromRaw(data['status']),
             expiresAt: data['expiresAt'] is int
                 ? DateTime.fromMillisecondsSinceEpoch(data['expiresAt'] as int)
-                : now().add(const Duration(hours: 24)),
+                : now().add(const Duration(minutes: 10)),
           ),
         );
       }
 
       final pairId = 'link_${trimmedStudentUid}_$uid';
-      final randomHex = List.generate(32, (_) => (DateTime.now().microsecondsSinceEpoch % 16).toRadixString(16)).join();
-      final expiresAt = now().add(const Duration(hours: 24));
+      final randomHex = generateAttemptId();
+      final expiresAt = now().add(const Duration(minutes: 10));
 
       final docRef = FirebaseFirestore.instance.collection('account_links').doc(pairId);
       final existingSnap = await docRef.get().timeout(timeout);
@@ -1014,7 +1090,7 @@ class ParentLinkingService {
   }
 
   ({ParentLinkingErrorCode code, String message}) _mapError(
-    FirebaseFunctionsException e, {
+    FirebaseException e, {
     required String actionLabel,
   }) {
     final serverMessage = e.message?.trim() ?? '';

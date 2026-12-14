@@ -363,25 +363,32 @@ export async function promoteEmergencyEvent(
       ? validated.parentLinkSnapshots
       : [];
 
-  const outboxTargets = eligibleSnapshots.map((snap) => {
-    const outboxId = computeEmergencyParentOutboxId(eventId, snap.parentUid);
-    const outboxRef = db
-      .collection(COLLECTIONS.PUSH_OUTBOX)
-      .doc(outboxId) as DocumentReference<PushOutboxDocument>;
-    return { snap, outboxId, outboxRef };
-  });
-
   return db.runTransaction<EmergencyPromotionOutcome>(async (tx) => {
     const nowMs = nowProvider();
     const now = Timestamp.fromMillis(nowMs);
 
-    const [txEventSnap, caseSnap, studentSnap, ...outboxSnaps] =
-      await Promise.all([
-        tx.get(eventRef),
-        tx.get(caseRef),
-        tx.get(studentRef),
-        ...outboxTargets.map((t) => tx.get(t.outboxRef)),
-      ]);
+    // READ PHASE: All tx.get() calls must complete before ANY tx.set/update/create calls!
+    const txEventSnap = await tx.get(eventRef);
+    const caseSnap = await tx.get(caseRef);
+    const studentSnap = await tx.get(studentRef);
+
+    const actualCaseId = caseSnap.exists
+      ? (caseSnap.data()?.caseId as string | undefined) ||
+        (caseSnap.data()?.eventId as string | undefined) ||
+        eventId
+      : eventId;
+
+    const outboxTargets = eligibleSnapshots.map((snap) => {
+      const outboxId = computeEmergencyParentOutboxId(actualCaseId, snap.parentUid);
+      const outboxRef = db
+        .collection(COLLECTIONS.PUSH_OUTBOX)
+        .doc(outboxId) as DocumentReference<PushOutboxDocument>;
+      return { snap, outboxId, outboxRef };
+    });
+
+    const outboxSnaps = await Promise.all(
+      outboxTargets.map((t) => tx.get(t.outboxRef))
+    );
 
     if (options.beforeTransactionCommit) {
       await options.beforeTransactionCommit(eventId);
@@ -406,6 +413,8 @@ export async function promoteEmergencyEvent(
       ? studentData.pendingEmergencyEventIds
       : [];
     const nextPending = currentPending.filter((id) => id !== eventId);
+
+    // WRITE PHASE: Strictly after ALL reads above!
 
     if (caseSnap.exists) {
       const caseData = caseSnap.data()!;
@@ -444,7 +453,7 @@ export async function promoteEmergencyEvent(
             const { snap, outboxId, outboxRef } = outboxTargets[i];
             tx.create(
               outboxRef,
-              buildParentEmergencyOutbox(outboxId, eventId, validated, snap, now, nowMs)
+              buildParentEmergencyOutbox(outboxId, actualCaseId, validated, snap, now, nowMs)
             );
           }
         }
@@ -523,7 +532,7 @@ export async function promoteEmergencyEvent(
         const { snap, outboxId, outboxRef } = outboxTargets[i];
         tx.create(
           outboxRef,
-          buildParentEmergencyOutbox(outboxId, eventId, validated, snap, now, nowMs)
+          buildParentEmergencyOutbox(outboxId, actualCaseId, validated, snap, now, nowMs)
         );
       }
     }

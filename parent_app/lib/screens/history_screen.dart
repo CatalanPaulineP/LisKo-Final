@@ -391,7 +391,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
     if (snap == null || !snap.isLoaded) return null;
     for (final c in snap.items) {
       if (c.studentUid == record.userId &&
-          (c.eventId == record.id || c.caseId == record.id)) {
+          (c.eventId == record.id ||
+              c.caseId == record.id ||
+              (record.caseId != null && c.caseId == record.caseId) ||
+              (c.lastEventId != null && c.lastEventId == record.id))) {
         return c;
       }
     }

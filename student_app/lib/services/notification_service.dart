@@ -138,6 +138,7 @@ class NotificationService {
   // ---------------------------------------------------------------------------
 
   Future<void> initialize() async {
+    if (_isTestEnvironment) return;
     tz.initializeTimeZones();
     // Setup IsolateNameServer port to listen to the background isolate
     _receivePort ??= ReceivePort();

@@ -11,10 +11,34 @@ import 'firebase_emulator_config.dart';
 import 'local_storage_service.dart';
 
 class SmsAlertService {
-  SmsAlertService({LocalStorageService? storageService})
-      : _storage = storageService ?? const LocalStorageService();
+  SmsAlertService({
+    LocalStorageService? storageService,
+    Future<SmsStatus> Function({
+      required String phoneNumber,
+      required String message,
+    })?
+    smsSenderOverride,
+    void Function(String message)? logSink,
+  }) : _storage = storageService ?? const LocalStorageService(),
+       _smsSenderOverride = smsSenderOverride,
+       _logSink = logSink;
 
   final LocalStorageService _storage;
+  final Future<SmsStatus> Function({
+    required String phoneNumber,
+    required String message,
+  })?
+  _smsSenderOverride;
+  final void Function(String message)? _logSink;
+
+  void _log(String message) {
+    final sink = _logSink;
+    if (sink != null) {
+      sink(message);
+    } else {
+      developer.log(message);
+    }
+  }
 
   bool get _isTestEnvironment {
     final binding = WidgetsBinding.instance.runtimeType.toString();
@@ -195,6 +219,7 @@ class SmsAlertService {
   }
 
   Future<List<String>> sendManualSos({
+    String? studentUid,
     double? latitude,
     double? longitude,
     double? accuracy,
@@ -213,11 +238,12 @@ class SmsAlertService {
         '$locLines\n'
         'Date & Time: $dateTimeStr';
 
-    return _internalDispatch(alertMessage);
+    return _internalDispatch(alertMessage, studentUid: studentUid);
   }
 
   Future<List<String>> dispatchEmergencyAlert({
     required String destination,
+    String? studentUid,
     double? latitude,
     double? longitude,
     double? accuracy,
@@ -249,45 +275,55 @@ class SmsAlertService {
           'Date & Time: $dateTimeStr';
     }
 
-    return _internalDispatch(alertMessage);
+    return _internalDispatch(alertMessage, studentUid: studentUid);
   }
 
-  Future<List<String>> _internalDispatch(String alertMessage) async {
-    developer.log('SmsAlertService: Starting emergency SMS dispatch.');
+  Future<List<String>> _internalDispatch(
+    String alertMessage, {
+    required String? studentUid,
+  }) async {
+    _log('SmsAlertService: Starting emergency SMS dispatch.');
     await triggerHapticAlert();
 
-    if (_isEmulatorOrTestEnvironment) {
-      developer.log(
+    if (_isEmulatorOrTestEnvironment && _smsSenderOverride == null) {
+      _log(
         'SmsAlertService: Suppressing native SIM SMS dispatch (SUPPRESSED_EMULATOR).',
       );
       return ['SUPPRESSED_EMULATOR'];
     }
 
-    final contacts = await _storage.readContacts();
-    if (contacts.isEmpty) {
-      developer.log('SmsAlertService: No trusted contacts configured to receive SOS.');
+    final normalizedUid = studentUid?.trim();
+    if (normalizedUid == null || normalizedUid.isEmpty) {
+      _log(
+        'SmsAlertService: Missing authenticated studentUid; dispatching to 0 recipients.',
+      );
       return [];
     }
 
-    if (!_isTestEnvironment) {
-      developer.log('SmsAlertService: SMS permission status: checking...');
+    final contacts = await _storage.readContacts(studentUid: normalizedUid);
+    if (contacts.isEmpty) {
+      _log('SmsAlertService: No trusted contacts configured to receive SOS.');
+      return [];
+    }
+
+    if (!_isTestEnvironment && _smsSenderOverride == null) {
+      _log('SmsAlertService: SMS permission status: checking...');
       final smsStatus = await Permission.sms.status;
       if (!smsStatus.isGranted) {
         final requested = await Permission.sms.request();
         if (!requested.isGranted) {
-          developer.log('SmsAlertService: SMS permission denied.');
+          _log('SmsAlertService: SMS permission denied.');
           throw Exception('SMS_PERMISSION_DENIED');
         }
       }
     }
 
-    developer.log('SmsAlertService: Found ${contacts.length} trusted contacts.');
-    for (final contact in contacts) {
-      developer.log('SmsAlertService: Contact found: ${contact.name} (${contact.phone})');
-    }
+    _log('SmsAlertService: Found ${contacts.length} trusted contact(s).');
 
     final dispatchedTo = <String>[];
-    for (final contact in contacts) {
+    for (var i = 0; i < contacts.length; i++) {
+      final contact = contacts[i];
+      final recipientLabel = 'recipient #${i + 1}';
       // Improved Phone Number Normalization
       String digitsOnly = contact.phone.replaceAll(RegExp(r'\D'), '');
       String cleanPhone = '';
@@ -302,35 +338,37 @@ class SmsAlertService {
       }
 
       if (cleanPhone.length < 10) {
-        developer.log('SmsAlertService: Invalid phone number format for ${contact.name} ($cleanPhone). Skipping.');
+        _log('SmsAlertService: Invalid phone number format for $recipientLabel. Skipping.');
         continue;
       }
 
-      developer.log('SmsAlertService: Normalized phone number for ${contact.name}: $cleanPhone');
-
-      if (!_isTestEnvironment) {
+      final sender = _smsSenderOverride;
+      if (!_isTestEnvironment || sender != null) {
         try {
-          developer.log('SmsAlertService: Attempting SMS send to ${contact.name} ($cleanPhone)...');
+          _log('SmsAlertService: Attempting SMS send to $recipientLabel...');
 
-          final result = await BackgroundSms.sendMessage(
-            phoneNumber: cleanPhone,
-            message: alertMessage,
-          ).timeout(const Duration(seconds: 10));
+          final result = await (sender != null
+                  ? sender(phoneNumber: cleanPhone, message: alertMessage)
+                  : BackgroundSms.sendMessage(
+                      phoneNumber: cleanPhone,
+                      message: alertMessage,
+                    ))
+              .timeout(const Duration(seconds: 10));
 
-          developer.log('SmsAlertService: BackgroundSms result: $result');
+          _log('SmsAlertService: SMS send result for $recipientLabel: $result');
 
           if (result == SmsStatus.sent) {
-            developer.log('SmsAlertService: SMS successfully handed to Android for ${contact.name} ($cleanPhone).');
+            _log('SmsAlertService: SMS handed to Android for $recipientLabel.');
             dispatchedTo.add('${contact.name} ($cleanPhone)');
           } else {
-            developer.log('SmsAlertService: SMS send failed. Status: $result. Adding to retry queue.');
+            _log('SmsAlertService: SMS send failed for $recipientLabel. Status: $result. Adding to retry queue.');
             await _addToRetryQueue(cleanPhone, alertMessage, contact.name);
           }
         } on PlatformException catch (e) {
-          developer.log('SmsAlertService: PlatformException (Native Error) while sending SMS to ${contact.name}: ${e.message}. Adding to retry queue.');
+          _log('SmsAlertService: PlatformException (${e.code}) while sending SMS to $recipientLabel. Adding to retry queue.');
           await _addToRetryQueue(cleanPhone, alertMessage, contact.name);
         } catch (e) {
-          developer.log('SmsAlertService: Exception while sending SMS to ${contact.name}: $e. Adding to retry queue.');
+          _log('SmsAlertService: Exception (${e.runtimeType}) while sending SMS to $recipientLabel. Adding to retry queue.');
           await _addToRetryQueue(cleanPhone, alertMessage, contact.name);
         }
       } else {
@@ -338,6 +376,7 @@ class SmsAlertService {
       }
     }
 
+    _log('SmsAlertService: Completed SMS dispatch to ${dispatchedTo.length} recipient(s).');
     return dispatchedTo;
   }
 
@@ -356,49 +395,56 @@ class SmsAlertService {
         'lastAttemptAt': DateTime.now().millisecondsSinceEpoch,
       });
       await _storage.savePendingSmsQueue(queue);
-      developer.log('SmsAlertService: Added message for $name to retry queue.');
+      _log('SmsAlertService: Added pending SMS to retry queue (queue size: ${queue.length}).');
     } catch (e) {
-      developer.log('SmsAlertService: Failed to add to retry queue: $e');
+      _log('SmsAlertService: Failed to add pending SMS to retry queue (${e.runtimeType}).');
     }
   }
 
   Future<void> processRetryQueue({bool isTestOverride = false}) async {
-    if (_isTestEnvironment && !isTestOverride) return;
+    if (_isTestEnvironment && !isTestOverride && _smsSenderOverride == null) {
+      return;
+    }
 
     final queue = await _storage.readPendingSmsQueue();
     if (queue.isEmpty) return;
 
-    developer.log('SmsAlertService: Processing retry queue with ${queue.length} items.');
+    _log('SmsAlertService: Processing retry queue with ${queue.length} item(s).');
     final List<Map<String, dynamic>> remainingQueue = [];
 
-    for (final item in queue) {
+    for (var i = 0; i < queue.length; i++) {
+      final item = queue[i];
+      final itemLabel = 'queued item #${i + 1}';
       final phone = item['phone'] as String;
       final message = item['message'] as String;
-      final name = item['name'] as String;
       final attempts = (item['attempts'] as int) + 1;
 
       if (attempts > 5) {
-        developer.log('SmsAlertService: Max retries (5) reached for $name. Dropping message.');
+        _log('SmsAlertService: Max retries (5) reached for $itemLabel. Dropping message.');
         continue;
       }
 
       try {
-        developer.log('SmsAlertService: Retry attempt $attempts for $name ($phone)...');
-        final result = await BackgroundSms.sendMessage(
-          phoneNumber: phone,
-          message: message,
-        ).timeout(const Duration(seconds: 10));
+        _log('SmsAlertService: Retry attempt $attempts for $itemLabel...');
+        final sender = _smsSenderOverride;
+        final result = await (sender != null
+                ? sender(phoneNumber: phone, message: message)
+                : BackgroundSms.sendMessage(
+                    phoneNumber: phone,
+                    message: message,
+                  ))
+            .timeout(const Duration(seconds: 10));
 
         if (result == SmsStatus.sent) {
-          developer.log('SmsAlertService: Retry successful for $name.');
+          _log('SmsAlertService: Retry successful for $itemLabel.');
         } else {
-          developer.log('SmsAlertService: Retry failed for $name. Status: $result.');
+          _log('SmsAlertService: Retry failed for $itemLabel. Status: $result.');
           item['attempts'] = attempts;
           item['lastAttemptAt'] = DateTime.now().millisecondsSinceEpoch;
           remainingQueue.add(item);
         }
       } catch (e) {
-        developer.log('SmsAlertService: Retry exception for $name: $e');
+        _log('SmsAlertService: Retry exception (${e.runtimeType}) for $itemLabel.');
         item['attempts'] = attempts;
         item['lastAttemptAt'] = DateTime.now().millisecondsSinceEpoch;
         remainingQueue.add(item);
@@ -412,6 +458,7 @@ class SmsAlertService {
   /// Does NOT perform GPS acquisition or reverse geocoding.
   Future<List<String>> dispatchPrimaryArrivalSms({
     required String destination,
+    String? studentUid,
   }) async {
     final dateTimeStr = _formatSmsDateTime();
     final destText = destination.isNotEmpty ? destination : 'destination';
@@ -420,34 +467,45 @@ class SmsAlertService {
         'LisKo: Student arrived safely at $destText.\n\n'
         'Date & Time: $dateTimeStr';
 
-    return _internalDispatchPrimaryOnly(alertMessage);
+    return _internalDispatchPrimaryOnly(alertMessage, studentUid: studentUid);
   }
 
   /// Sends SMS ONLY to the Primary Emergency Contact (contacts[0] / contacts.first).
-  Future<List<String>> _internalDispatchPrimaryOnly(String alertMessage) async {
-    developer.log('SmsAlertService: Starting Primary-only safe-arrival SMS dispatch.');
+  Future<List<String>> _internalDispatchPrimaryOnly(
+    String alertMessage, {
+    required String? studentUid,
+  }) async {
+    _log('SmsAlertService: Starting Primary-only safe-arrival SMS dispatch.');
 
-    if (_isEmulatorOrTestEnvironment) {
-      developer.log(
+    if (_isEmulatorOrTestEnvironment && _smsSenderOverride == null) {
+      _log(
         'SmsAlertService: Suppressing Primary safe-arrival native SIM SMS dispatch (SUPPRESSED_EMULATOR).',
       );
       return ['SUPPRESSED_EMULATOR'];
     }
 
-    final contacts = await _storage.readContacts();
+    final normalizedUid = studentUid?.trim();
+    if (normalizedUid == null || normalizedUid.isEmpty) {
+      _log(
+        'SmsAlertService: Missing authenticated studentUid; dispatching safe-arrival SMS to 0 recipients.',
+      );
+      return [];
+    }
+
+    final contacts = await _storage.readContacts(studentUid: normalizedUid);
     if (contacts.isEmpty) {
-      developer.log('SmsAlertService: No trusted contacts configured to receive safe-arrival SMS.');
+      _log('SmsAlertService: No trusted contacts configured to receive safe-arrival SMS.');
       return [];
     }
 
     final primaryContact = contacts.first;
 
-    if (!_isTestEnvironment) {
+    if (!_isTestEnvironment && _smsSenderOverride == null) {
       final smsStatus = await Permission.sms.status;
       if (!smsStatus.isGranted) {
         final requested = await Permission.sms.request();
         if (!requested.isGranted) {
-          developer.log('SmsAlertService: SMS permission denied for safe-arrival SMS.');
+          _log('SmsAlertService: SMS permission denied for safe-arrival SMS.');
           return [];
         }
       }
@@ -467,24 +525,27 @@ class SmsAlertService {
     }
 
     if (cleanPhone.length < 10) {
-      developer.log('SmsAlertService: Invalid phone number format for primary contact (${primaryContact.name}).');
+      _log('SmsAlertService: Invalid phone number format for primary contact.');
       return [];
     }
 
     final dispatchedTo = <String>[];
-    if (!_isTestEnvironment) {
+    final sender = _smsSenderOverride;
+    if (!_isTestEnvironment || sender != null) {
       try {
-        final result = await BackgroundSms.sendMessage(
-          phoneNumber: cleanPhone,
-          message: alertMessage,
-        );
+        final result = await (sender != null
+            ? sender(phoneNumber: cleanPhone, message: alertMessage)
+            : BackgroundSms.sendMessage(
+                phoneNumber: cleanPhone,
+                message: alertMessage,
+              ));
 
         if (result == SmsStatus.sent) {
-          developer.log('SmsAlertService: Safe-arrival SMS sent to primary contact ${primaryContact.name} ($cleanPhone).');
+          _log('SmsAlertService: Safe-arrival SMS sent to primary contact (1 recipient).');
           dispatchedTo.add('${primaryContact.name} ($cleanPhone)');
         }
       } catch (e) {
-        developer.log('SmsAlertService: Exception while sending safe-arrival SMS to primary contact: $e');
+        _log('SmsAlertService: Exception (${e.runtimeType}) while sending safe-arrival SMS to primary contact.');
       }
     } else {
       dispatchedTo.add('${primaryContact.name} ($cleanPhone)');

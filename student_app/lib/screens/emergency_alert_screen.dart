@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:vibration/vibration.dart';
 import '../constants/app_colors.dart';
@@ -12,6 +12,7 @@ class EmergencyAlertScreen extends StatefulWidget {
     this.onExtend,
     this.immediateExecute = false,
     this.skipCompletionDelay = false,
+    this.parentLinkNotice,
   });
 
   final Future<void> Function() onExecute;
@@ -20,6 +21,11 @@ class EmergencyAlertScreen extends StatefulWidget {
   final VoidCallback? onExtend;
   final bool immediateExecute;
   final bool skipCompletionDelay;
+
+  /// Optional non-blocking notice shown when no active Parent is connected or
+  /// link verification is unavailable (e.g. offline), clarifying that trusted
+  /// contacts are the available SMS notification route.
+  final String? parentLinkNotice;
 
   @override
   State<EmergencyAlertScreen> createState() => _EmergencyAlertScreenState();
@@ -102,7 +108,7 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen> {
       backgroundColor: AppColors.primary,
       body: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 40.0),
+          padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 20.0),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -121,9 +127,9 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen> {
                   color: AppColors.primary,
                 ),
               ),
-              const SizedBox(height: 32),
-              Text(
-                widget.isManualSos ? 'Manual SOS Triggered' : 'Inactivity Safety Alert',
+                const SizedBox(height: 20),
+                Text(
+                  widget.isManualSos ? 'Manual SOS Triggered' : 'Inactivity Safety Alert',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 32,
@@ -167,6 +173,34 @@ class _EmergencyAlertScreenState extends State<EmergencyAlertScreen> {
                   ),
                 ),
                 const Spacer(),
+              ],
+              if (widget.parentLinkNotice != null &&
+                  widget.parentLinkNotice!.trim().isNotEmpty) ...[
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.22),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Text(
+                    widget.parentLinkNotice!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                      height: 1.35,
+                    ),
+                  ),
+                ),
               ],
               if (_executing)
                 const CircularProgressIndicator(color: Colors.white),

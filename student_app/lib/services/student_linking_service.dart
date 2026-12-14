@@ -4,6 +4,7 @@ import 'dart:developer' as developer;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/widgets.dart';
 
 import 'firebase_emulator_config.dart';
@@ -38,6 +39,22 @@ enum AccountLinkStatus {
         return AccountLinkStatus.unknown;
     }
   }
+}
+
+/// Result of a server-authoritative check for an active Parent link.
+///
+/// Explicitly distinguishes confirmed unlinked state from network/auth errors
+/// so callers never treat an offline failure as proof that no Parent is linked.
+enum ParentLinkVerificationState {
+  /// Server read succeeded and `activeParentUids` is non-empty.
+  activeParentConfirmed,
+
+  /// Server read succeeded and `activeParentUids` is empty (or student doc does
+  /// not exist yet).
+  noActiveParentConfirmed,
+
+  /// Server verification could not complete (offline, timeout, auth/server error).
+  verificationUnavailable,
 }
 
 /// Error categories returned by [StudentLinkingService].
@@ -157,6 +174,40 @@ class AccountLinkRecord {
         .toList();
     if (parts.isEmpty) return 'PG';
     return parts.map((p) => p.substring(0, 1).toUpperCase()).join();
+  }
+
+  AccountLinkRecord copyWith({
+    String? pairId,
+    String? studentUid,
+    String? parentUid,
+    AccountLinkStatus? status,
+    String? attemptId,
+    DateTime? requestedAt,
+    DateTime? expiresAt,
+    DateTime? updatedAt,
+    DateTime? approvedAt,
+    DateTime? rejectedAt,
+    DateTime? unlinkedAt,
+    String? unlinkedByUid,
+    String? parentFullName,
+    String? parentRelationship,
+  }) {
+    return AccountLinkRecord(
+      pairId: pairId ?? this.pairId,
+      studentUid: studentUid ?? this.studentUid,
+      parentUid: parentUid ?? this.parentUid,
+      status: status ?? this.status,
+      attemptId: attemptId ?? this.attemptId,
+      requestedAt: requestedAt ?? this.requestedAt,
+      expiresAt: expiresAt ?? this.expiresAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      approvedAt: approvedAt ?? this.approvedAt,
+      rejectedAt: rejectedAt ?? this.rejectedAt,
+      unlinkedAt: unlinkedAt ?? this.unlinkedAt,
+      unlinkedByUid: unlinkedByUid ?? this.unlinkedByUid,
+      parentFullName: parentFullName ?? this.parentFullName,
+      parentRelationship: parentRelationship ?? this.parentRelationship,
+    );
   }
 
   static DateTime? _parseTimestamp(dynamic raw) {
@@ -302,6 +353,8 @@ class StudentLinkingService {
       _watchLinksOverride = null,
       _watchStudentDocOverride = null,
       _refreshLinksOverride = null,
+      _fetchParentDocOverride = null,
+      _watchParentDocOverride = null,
       _nowOverride = null;
 
   @visibleForTesting
@@ -317,6 +370,10 @@ class StudentLinkingService {
     watchStudentDocOverride,
     Future<StudentLinksSnapshot> Function(String studentUid)?
     refreshLinksOverride,
+    Future<Map<String, dynamic>?> Function(String parentUid)?
+    fetchParentDocOverride,
+    Stream<Map<String, dynamic>?> Function(String parentUid)?
+    watchParentDocOverride,
     DateTime Function()? nowOverride,
   }) : _useTestStub = false,
        _resolveUidOverride = resolveUidOverride,
@@ -324,6 +381,8 @@ class StudentLinkingService {
        _watchLinksOverride = watchLinksOverride,
        _watchStudentDocOverride = watchStudentDocOverride,
        _refreshLinksOverride = refreshLinksOverride,
+       _fetchParentDocOverride = fetchParentDocOverride,
+       _watchParentDocOverride = watchParentDocOverride,
        _nowOverride = nowOverride;
 
   final bool _useTestStub;
@@ -339,6 +398,10 @@ class StudentLinkingService {
   _watchStudentDocOverride;
   final Future<StudentLinksSnapshot> Function(String studentUid)?
   _refreshLinksOverride;
+  final Future<Map<String, dynamic>?> Function(String parentUid)?
+  _fetchParentDocOverride;
+  final Stream<Map<String, dynamic>?> Function(String parentUid)?
+  _watchParentDocOverride;
   final DateTime Function()? _nowOverride;
 
   final Set<String> _inFlightPairs = <String>{};
@@ -357,6 +420,16 @@ class StudentLinkingService {
       'version': 1,
       'studentUid': trimmed,
     });
+  }
+
+  /// Computes the deterministic SHA-256 pair ID digest matching [crypto.ts]:
+  ///   `${studentUid.length}:${studentUid}|${parentUid.length}:${parentUid}`
+  static String computePairId(String studentUid, String parentUid) {
+    if (studentUid.trim().isEmpty || parentUid.trim().isEmpty) {
+      throw ArgumentError('Both studentUid and parentUid must be non-empty strings.');
+    }
+    final canonicalTuple = '${studentUid.length}:$studentUid|${parentUid.length}:$parentUid';
+    return sha256.convert(utf8.encode(canonicalTuple)).toString().toLowerCase();
   }
 
   bool get _isTestEnvironment {
@@ -455,11 +528,34 @@ class StudentLinkingService {
       final data = linkDoc.data()!;
       final parentUid = (data['parentUid'] as String?)?.trim() ?? '';
       final studentUid = (data['studentUid'] as String?)?.trim() ?? '';
+      final status = AccountLinkStatus.fromRaw(data['status']);
 
       if (studentUid != uid || parentUid.isEmpty) {
         return LinkingActionResult.failure(
           code: StudentLinkingErrorCode.permissionDenied,
           message: 'You are not authorized to approve this request.',
+        );
+      }
+
+      if (status != AccountLinkStatus.pending) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.failedPrecondition,
+          message: 'Connection request is no longer pending.',
+        );
+      }
+
+      final rawExpiresAt = data['expiresAt'];
+      DateTime? expiresAt;
+      if (rawExpiresAt is Timestamp) {
+        expiresAt = rawExpiresAt.toDate();
+      } else if (rawExpiresAt is int) {
+        expiresAt = DateTime.fromMillisecondsSinceEpoch(rawExpiresAt);
+      }
+      final isExpired = expiresAt == null || !now().isBefore(expiresAt);
+      if (isExpired) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.failedPrecondition,
+          message: 'Connection request has expired or is invalid.',
         );
       }
 
@@ -579,18 +675,155 @@ class StudentLinkingService {
     }
   }
 
-  /// Unlinks an active Parent/Guardian via `unlinkParent`.
+  /// Unlinks an active Parent/Guardian via atomic direct WriteBatch.
   Future<LinkingActionResult> unlinkParent({
     required String pairId,
     Duration timeout = const Duration(seconds: 15),
   }) async {
-    return _runPairAction(
-      pairId: pairId,
-      functionName: 'unlinkParent',
-      payload: <String, dynamic>{'pairId': pairId},
-      actionLabel: 'unlink this parent or guardian',
-      timeout: timeout,
-    );
+    final trimmedPairId = pairId.trim();
+    if (trimmedPairId.isEmpty) {
+      return LinkingActionResult.failure(
+        code: StudentLinkingErrorCode.invalidArgument,
+        message: 'Invalid connection reference.',
+      );
+    }
+
+    if (_callFunctionOverride != null) {
+      return _runPairAction(
+        pairId: trimmedPairId,
+        functionName: 'unlinkParent',
+        payload: <String, dynamic>{'pairId': trimmedPairId},
+        actionLabel: 'unlink this parent or guardian',
+        timeout: timeout,
+      );
+    }
+
+    if (_inFlightPairs.contains(trimmedPairId)) {
+      return LinkingActionResult.failure(
+        code: StudentLinkingErrorCode.inFlight,
+        message: 'This action is already in progress. Please wait.',
+      );
+    }
+
+    _inFlightPairs.add(trimmedPairId);
+    try {
+      final uid = await _resolveUid();
+      if (uid == null || uid.isEmpty) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.unauthenticated,
+          message: 'Internet access is required to unlink this parent or guardian.',
+        );
+      }
+
+      final linkDoc = await FirebaseFirestore.instance
+          .collection('account_links')
+          .doc(trimmedPairId)
+          .get()
+          .timeout(timeout);
+
+      if (!linkDoc.exists || linkDoc.data() == null) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.notFound,
+          message: 'Connection record not found.',
+        );
+      }
+
+      final data = linkDoc.data()!;
+      final parentUid = (data['parentUid'] as String?)?.trim() ?? '';
+      final studentUid = (data['studentUid'] as String?)?.trim() ?? '';
+      final currentStatus = AccountLinkStatus.fromRaw(data['status']);
+
+      final expectedPairId = 'link_${studentUid}_$parentUid';
+      if (trimmedPairId != expectedPairId) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.invalidArgument,
+          message: 'Invalid connection pair reference.',
+        );
+      }
+
+      if (studentUid != uid && parentUid != uid) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.permissionDenied,
+          message: 'You are not authorized to unlink this account pair.',
+        );
+      }
+
+      if (currentStatus != AccountLinkStatus.active) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.failedPrecondition,
+          message: 'Account link is not active.',
+        );
+      }
+
+      final studentDoc = await FirebaseFirestore.instance
+          .collection('students')
+          .doc(studentUid)
+          .get()
+          .timeout(timeout);
+
+      final studentData = studentDoc.data();
+      final currentActiveParents = studentData != null && studentData['activeParentUids'] is List
+          ? List<String>.from(studentData['activeParentUids'] as List)
+          : <String>[];
+      final nextActiveParents = currentActiveParents.where((id) => id != parentUid).toList();
+
+      final activeEmergencyCases = studentData != null && studentData['activeEmergencyCaseIds'] is List
+          ? List<String>.from(studentData['activeEmergencyCaseIds'] as List)
+          : <String>[];
+      final pendingEmergencyEvents = studentData != null && studentData['pendingEmergencyEventIds'] is List
+          ? List<String>.from(studentData['pendingEmergencyEventIds'] as List)
+          : <String>[];
+
+      if (nextActiveParents.isEmpty && (activeEmergencyCases.isNotEmpty || pendingEmergencyEvents.isNotEmpty)) {
+        return LinkingActionResult.failure(
+          code: StudentLinkingErrorCode.failedPrecondition,
+          message: 'Cannot unlink the last active parent while an emergency remains unresolved.',
+        );
+      }
+
+      final batch = FirebaseFirestore.instance.batch();
+      final linkRef = FirebaseFirestore.instance.collection('account_links').doc(trimmedPairId);
+      final studentRef = FirebaseFirestore.instance.collection('students').doc(studentUid);
+
+      batch.update(linkRef, {
+        'status': 'unlinked',
+        'unlinkedAt': FieldValue.serverTimestamp(),
+        'unlinkedByUid': uid,
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+
+      batch.update(studentRef, {
+        'activeParentUids': FieldValue.arrayRemove([parentUid]),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+
+      await batch.commit().timeout(timeout);
+
+      return LinkingActionResult.success(
+        pairId: trimmedPairId,
+        status: AccountLinkStatus.unlinked,
+        activeParentCount: nextActiveParents.length,
+      );
+    } on TimeoutException {
+      return LinkingActionResult.failure(
+        code: StudentLinkingErrorCode.timeout,
+        message: 'The request timed out. Refreshing your connection status.',
+        wasTimeout: true,
+      );
+    } on FirebaseException catch (e) {
+      final mapped = _mapError(e, actionLabel: 'unlink this parent or guardian');
+      return LinkingActionResult.failure(
+        code: mapped.code,
+        message: mapped.message,
+      );
+    } catch (e) {
+      return LinkingActionResult.failure(
+        code: StudentLinkingErrorCode.unknown,
+        message: 'Unable to unlink this parent or guardian right now.',
+      );
+    } finally {
+      _inFlightPairs.remove(trimmedPairId);
+    }
   }
 
   Future<LinkingActionResult> _runPairAction({
@@ -665,40 +898,218 @@ class StudentLinkingService {
     }
   }
 
-  /// Watches `account_links` scoped strictly by `studentUid == currentStudentUid`.
-  ///
-  /// Uses a single-field query (no composite index required).
-  Stream<StudentLinksSnapshot> watchAccountLinks() async* {
-    if (_isTestEnvironment && _watchLinksOverride == null) {
-      yield const StudentLinksSnapshot(links: []);
-      return;
+  final Map<String, String> _liveParentNameCache = <String, String>{};
+
+  /// Resolves the current authorized live `fullName` from `parents/{parentUid}`.
+  /// Retains fallback on error, missing document, empty name, or offline state.
+  Future<String?> resolveParentFullName(String parentUid) async {
+    final trimmedParentUid = parentUid.trim();
+    if (trimmedParentUid.isEmpty) return null;
+
+    final fetchOverride = _fetchParentDocOverride;
+    if (fetchOverride != null) {
+      try {
+        final data = await fetchOverride(trimmedParentUid);
+        final rawName = data?['fullName'];
+        if (rawName is String && rawName.trim().isNotEmpty) {
+          final normalized = rawName.trim();
+          _liveParentNameCache[trimmedParentUid] = normalized;
+          return normalized;
+        }
+      } catch (_) {
+        // Fallback on error
+      }
+      return _liveParentNameCache[trimmedParentUid];
     }
 
-    final uid = await _resolveUid();
-    if (uid == null || uid.isEmpty) {
-      yield const StudentLinksSnapshot(links: [], isFromCache: true);
-      return;
+    try {
+      final parentDoc = await FirebaseFirestore.instance
+          .collection('parents')
+          .doc(trimmedParentUid)
+          .get();
+      if (parentDoc.exists && parentDoc.data() != null) {
+        final rawName = parentDoc.data()!['fullName'];
+        if (rawName is String && rawName.trim().isNotEmpty) {
+          final normalized = rawName.trim();
+          _liveParentNameCache[trimmedParentUid] = normalized;
+          return normalized;
+        }
+      }
+    } catch (_) {
+      // Retain cache/fallback on error or offline
+    }
+    return _liveParentNameCache[trimmedParentUid];
+  }
+
+  /// Helper to enrich account link records with authorized live parent names for active links.
+  Future<List<AccountLinkRecord>> enrichRecordsWithLiveNames(
+    List<AccountLinkRecord> records,
+  ) async {
+    return Future.wait(records.map((record) async {
+      if (record.status != AccountLinkStatus.active || record.parentUid.trim().isEmpty) {
+        return record;
+      }
+      final liveName = await resolveParentFullName(record.parentUid);
+      if (liveName != null && liveName.trim().isNotEmpty) {
+        return record.copyWith(parentFullName: liveName.trim());
+      }
+      return record;
+    }));
+  }
+
+  /// Watches `account_links` scoped strictly by `studentUid == currentStudentUid`
+  /// and maintains continuous Firestore snapshot listeners for active linked Parent profiles.
+  Stream<StudentLinksSnapshot> watchAccountLinks() {
+    if (_isTestEnvironment && _watchLinksOverride == null && _watchParentDocOverride == null) {
+      return Stream.value(const StudentLinksSnapshot(links: []));
     }
 
-    if (_watchLinksOverride != null) {
-      yield* _watchLinksOverride(uid);
-      return;
-    }
+    late StreamController<StudentLinksSnapshot> controller;
+    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? linksSub;
+    StreamSubscription<StudentLinksSnapshot>? overrideSub;
+    final Map<String, StreamSubscription<dynamic>> parentSubs = {};
+    StudentLinksSnapshot? latestSnapshot;
+    List<AccountLinkRecord> latestRawRecords = [];
 
-    final query = FirebaseFirestore.instance
-        .collection('account_links')
-        .where('studentUid', isEqualTo: uid);
+    void emitEnrichedSnapshot() {
+      if (controller.isClosed) return;
+      final enriched = latestRawRecords.map((record) {
+        if (record.status == AccountLinkStatus.active &&
+            record.parentUid.trim().isNotEmpty) {
+          final liveName = _liveParentNameCache[record.parentUid.trim()];
+          if (liveName != null && liveName.trim().isNotEmpty) {
+            return record.copyWith(parentFullName: liveName.trim());
+          }
+        }
+        return record;
+      }).toList();
 
-    yield* query.snapshots(includeMetadataChanges: true).map((snapshot) {
-      final records = snapshot.docs
-          .map((doc) => AccountLinkRecord.fromMap(doc.data(), fallbackPairId: doc.id))
-          .toList();
-      return StudentLinksSnapshot(
-        links: records,
-        isFromCache: snapshot.metadata.isFromCache,
-        hasPendingWrites: snapshot.metadata.hasPendingWrites,
+      controller.add(
+        StudentLinksSnapshot(
+          links: enriched,
+          isFromCache: latestSnapshot?.isFromCache ?? false,
+          hasPendingWrites: latestSnapshot?.hasPendingWrites ?? false,
+        ),
       );
-    });
+    }
+
+    void updateParentListeners(List<AccountLinkRecord> records) {
+      final activeParentUids = records
+          .where((r) => r.status == AccountLinkStatus.active && r.parentUid.trim().isNotEmpty)
+          .map((r) => r.parentUid.trim())
+          .toSet();
+
+      // Cancel obsolete subscriptions for parents no longer active
+      final obsoleteUids = parentSubs.keys.where((uid) => !activeParentUids.contains(uid)).toList();
+      for (final uid in obsoleteUids) {
+        parentSubs[uid]?.cancel();
+        parentSubs.remove(uid);
+      }
+
+      // Add subscriptions for newly active parents
+      for (final pUid in activeParentUids) {
+        if (parentSubs.containsKey(pUid)) continue;
+
+        final watchParentOverride = _watchParentDocOverride;
+        if (watchParentOverride != null) {
+          final sub = watchParentOverride(pUid).listen((data) {
+            final rawName = data?['fullName'];
+            if (rawName is String && rawName.trim().isNotEmpty) {
+              _liveParentNameCache[pUid] = rawName.trim();
+              emitEnrichedSnapshot();
+            }
+          }, onError: (_) {
+            // Retain cache/fallback on error
+          });
+          parentSubs[pUid] = sub;
+        } else if (!_isTestEnvironment) {
+          try {
+            final docRef = FirebaseFirestore.instance.collection('parents').doc(pUid);
+            final sub = docRef.snapshots().listen((snap) {
+              if (snap.exists && snap.data() != null) {
+                final rawName = snap.data()!['fullName'];
+                if (rawName is String && rawName.trim().isNotEmpty) {
+                  _liveParentNameCache[pUid] = rawName.trim();
+                  emitEnrichedSnapshot();
+                }
+              }
+            }, onError: (_) {
+              // Retain cache/fallback on error or permission denied
+            });
+            parentSubs[pUid] = sub;
+          } catch (_) {
+            // Ignored, fallback retained
+          }
+        }
+      }
+    }
+
+    controller = StreamController<StudentLinksSnapshot>(
+      onListen: () async {
+        final uid = await _resolveUid();
+        if (uid == null || uid.isEmpty) {
+          if (!controller.isClosed) {
+            controller.add(const StudentLinksSnapshot(links: [], isFromCache: true));
+          }
+          return;
+        }
+
+        final watchOverride = _watchLinksOverride;
+        if (watchOverride != null) {
+          overrideSub = watchOverride(uid).listen(
+            (snap) async {
+              latestSnapshot = snap;
+              latestRawRecords = snap.links;
+              await enrichRecordsWithLiveNames(snap.links);
+              updateParentListeners(snap.links);
+              emitEnrichedSnapshot();
+            },
+            onError: (err) {
+              if (!controller.isClosed) controller.addError(err);
+            },
+          );
+          return;
+        }
+
+        final query = FirebaseFirestore.instance
+            .collection('account_links')
+            .where('studentUid', isEqualTo: uid);
+
+        linksSub = query.snapshots(includeMetadataChanges: true).listen(
+          (snapshot) async {
+            final records = snapshot.docs
+                .map((doc) => AccountLinkRecord.fromMap(doc.data(), fallbackPairId: doc.id))
+                .toList();
+
+            latestSnapshot = StudentLinksSnapshot(
+              links: records,
+              isFromCache: snapshot.metadata.isFromCache,
+              hasPendingWrites: snapshot.metadata.hasPendingWrites,
+            );
+            latestRawRecords = records;
+
+            // One-time initial fetch for any new active parent name
+            await enrichRecordsWithLiveNames(records);
+
+            updateParentListeners(records);
+            emitEnrichedSnapshot();
+          },
+          onError: (err) {
+            if (!controller.isClosed) controller.addError(err);
+          },
+        );
+      },
+      onCancel: () {
+        overrideSub?.cancel();
+        linksSub?.cancel();
+        for (final sub in parentSubs.values) {
+          sub.cancel();
+        }
+        parentSubs.clear();
+      },
+    );
+
+    return controller.stream;
   }
 
   /// Watches the authenticated Student's own `students/{uid}` document.
@@ -735,6 +1146,68 @@ class StudentLinkingService {
     });
   }
 
+  /// Verifies server-authoritative presence of at least one active Parent connection.
+  /// Performs a server-authoritative check of `students/{uid}.activeParentUids`
+  /// and distinguishes active parent, confirmed no-parent, and network/auth
+  /// unavailability.
+  Future<ParentLinkVerificationState> checkActiveParentLinkState({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    try {
+      final uid = await _resolveUid();
+      if (uid == null || uid.isEmpty) {
+        return ParentLinkVerificationState.verificationUnavailable;
+      }
+
+      if (_watchStudentDocOverride != null) {
+        final snap = await _watchStudentDocOverride(uid).first;
+        return snap.activeParentUids.isNotEmpty
+            ? ParentLinkVerificationState.activeParentConfirmed
+            : ParentLinkVerificationState.noActiveParentConfirmed;
+      }
+
+      if (_isTestEnvironment) {
+        return ParentLinkVerificationState.verificationUnavailable;
+      }
+
+      final snap = await FirebaseFirestore.instance
+          .collection('students')
+          .doc(uid)
+          .get(const GetOptions(source: Source.server))
+          .timeout(timeout);
+
+      if (!snap.exists || snap.data() == null) {
+        return ParentLinkVerificationState.noActiveParentConfirmed;
+      }
+      final data = snap.data()!;
+      final rawParents = data['activeParentUids'];
+      if (rawParents is List) {
+        final activeParents = rawParents
+            .whereType<String>()
+            .where((s) => s.isNotEmpty)
+            .toList();
+        return activeParents.isNotEmpty
+            ? ParentLinkVerificationState.activeParentConfirmed
+            : ParentLinkVerificationState.noActiveParentConfirmed;
+      }
+      return ParentLinkVerificationState.noActiveParentConfirmed;
+    } catch (e) {
+      debugPrint(
+        '[StudentLinkingService] Server active parent verification unavailable: $e',
+      );
+      return ParentLinkVerificationState.verificationUnavailable;
+    }
+  }
+
+  /// Convenience boolean wrapper that fails closed (`false`) unless an active
+  /// Parent link is confirmed by the server. Used for trip-creation gating.
+  Future<bool> verifyActiveParentLink({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final state = await checkActiveParentLinkState(timeout: timeout);
+    return state == ParentLinkVerificationState.activeParentConfirmed;
+  }
+
   /// Forces a server-authoritative fetch of `account_links` for the current
   /// Student (used after a client timeout or manual refresh).
   Future<StudentLinksSnapshot?> refreshLinksFromServer({
@@ -761,8 +1234,9 @@ class StudentLinkingService {
       final records = snapshot.docs
           .map((doc) => AccountLinkRecord.fromMap(doc.data(), fallbackPairId: doc.id))
           .toList();
+      final enriched = await enrichRecordsWithLiveNames(records);
       return StudentLinksSnapshot(
-        links: records,
+        links: enriched,
         isFromCache: snapshot.metadata.isFromCache,
         hasPendingWrites: snapshot.metadata.hasPendingWrites,
       );
@@ -773,7 +1247,7 @@ class StudentLinkingService {
   }
 
   ({StudentLinkingErrorCode code, String message}) _mapError(
-    FirebaseFunctionsException e, {
+    FirebaseException e, {
     required String actionLabel,
   }) {
     final serverMessage = e.message?.trim() ?? '';

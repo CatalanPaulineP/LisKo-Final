@@ -35,6 +35,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../constants/app_colors.dart';
 import '../constants/app_icons.dart';
 import '../services/auth_service.dart';
+import '../services/firebase_service.dart';
 import '../services/local_storage_service.dart';
 import '../widgets/action_buttons.dart';
 import '../widgets/app_icon.dart';
@@ -107,7 +108,8 @@ class _ContactsTabState extends State<ContactsTab> with WidgetsBindingObserver {
   }
 
   Future<void> _loadContactsAndProtectionState() async {
-    final loaded = await _storage.readContacts();
+    final studentUid = await FirebaseService().ensureAnonymousAuth();
+    final loaded = await _storage.readContacts(studentUid: studentUid);
     final protectEnabled = await _storage.readProtectContactsEnabled();
     if (mounted) {
       setState(() {
@@ -140,10 +142,20 @@ class _ContactsTabState extends State<ContactsTab> with WidgetsBindingObserver {
   }
 
   Future<void> _updateContacts(List<ContactPerson> updated) async {
-    await _storage.saveContacts(updated);
-    if (mounted) {
-      setState(() => _contacts = updated);
+    final studentUid = await FirebaseService().ensureAnonymousAuth();
+    final saved = await _storage.saveContacts(updated, studentUid: studentUid);
+    if (!mounted) return;
+    if (!saved) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not save contacts because your Student session is not signed in. Please try again.',
+          ),
+        ),
+      );
+      return;
     }
+    setState(() => _contacts = updated);
   }
 
   void _openEditContactModal(ContactPerson contact, int index) {

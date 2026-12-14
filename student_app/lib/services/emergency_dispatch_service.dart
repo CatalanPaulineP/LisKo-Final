@@ -20,6 +20,8 @@
 // - SMS dispatch and Firestore recording are independent: a preparation or
 //   recording failure never blocks SMS, notifications, or local history.
 // ==============================================================================
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'firebase_service.dart';
@@ -46,6 +48,16 @@ enum ManualSosRecordingStatus {
   recordingFailed,
 }
 
+/// Identifies which Student UI entry point initiated a manual emergency.
+///
+/// Preserved as in-memory/diagnostic metadata without adding unauthorized keys
+/// to Firestore `emergency_events` or `emergency_cases` documents.
+enum EmergencyTriggerSource {
+  distressSignal,
+  needHelp,
+  sosWidget,
+}
+
 /// Outcome payload of [EmergencyDispatchService.executeManualSosDispatch].
 class ManualSosDispatchResult {
   const ManualSosDispatchResult._({
@@ -53,6 +65,7 @@ class ManualSosDispatchResult {
     required this.permissionDenied,
     required this.eventId,
     required this.recordingStatus,
+    required this.triggerSource,
     this.latitude,
     this.longitude,
     this.accuracy,
@@ -63,6 +76,9 @@ class ManualSosDispatchResult {
     this.recordingStacktrace,
     this.receipt,
   });
+
+  /// Which Student emergency entry point triggered this dispatch.
+  final EmergencyTriggerSource triggerSource;
 
   /// Trusted contacts that received the Manual SOS SMS.
   final List<String> sentList;
@@ -146,8 +162,15 @@ class EmergencyDispatchService {
     Duration? totalDuration,
     DateTime? startedAt,
     DateTime? expectedArrivalAt,
+    EmergencyTriggerSource? triggerSource,
+    Duration authTimeout = const Duration(seconds: 5),
   }) async {
     final activeTripId = (tripId != null && tripId.isNotEmpty) ? tripId : '';
+    final effectiveSource =
+        triggerSource ??
+        (activeTripId.isNotEmpty
+            ? EmergencyTriggerSource.needHelp
+            : EmergencyTriggerSource.distressSignal);
     final eventId = _eventIdGenerator();
     final triggeredAtMs = DateTime.now().millisecondsSinceEpoch;
 
@@ -192,12 +215,42 @@ class EmergencyDispatchService {
       '(request built: ${emergencyEventRequest != null}).',
     );
 
+    // Resolve authenticated Student UID safely. An auth exception, timeout,
+    // or null UID must NEVER crash SOS handling or fabricate/substitute a UID.
+    String? studentUid;
+    Object? authError;
+    StackTrace? authStacktrace;
+    try {
+      final resolved = await _firebaseService
+          .ensureAnonymousAuth(timeout: authTimeout)
+          .timeout(authTimeout);
+      final trimmed = resolved?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) {
+        studentUid = trimmed;
+      }
+    } on TimeoutException catch (e, st) {
+      authError = e;
+      authStacktrace = st;
+      debugPrint(
+        '[EmergencyDispatchService] Authentication timed out for $eventId; '
+        'proceeding without an unverified UID.',
+      );
+    } catch (e, st) {
+      authError = e;
+      authStacktrace = st;
+      debugPrint(
+        '[EmergencyDispatchService] Authentication failed for $eventId '
+        '(${e.runtimeType}); proceeding without an unverified UID.',
+      );
+    }
+
     // SMS dispatch is independent of Firestore outcome. It always runs.
     List<String> sentList = [];
     bool permissionDenied = (locError == 'Permission Denied');
     try {
       debugPrint('[EmergencyDispatchService] Dispatching Manual SOS alert...');
       sentList = await _smsAlertService.sendManualSos(
+        studentUid: studentUid,
         latitude: lat,
         longitude: lng,
         accuracy: acc,
@@ -205,10 +258,16 @@ class EmergencyDispatchService {
         isLastKnown: isLastKnown,
         locationCapturedAt: locationCapturedAt,
       );
-      debugPrint(
-        '[EmergencyDispatchService] SMS successfully dispatched to '
-        '${sentList.length} contacts.',
-      );
+      if (sentList.isEmpty) {
+        debugPrint(
+          '[EmergencyDispatchService] No trusted contacts configured; 0 SMS messages dispatched.',
+        );
+      } else {
+        debugPrint(
+          '[EmergencyDispatchService] SMS dispatched to '
+          '${sentList.length} contact(s).',
+        );
+      }
       await NotificationService().showEmergencySentNotification(
         sentList,
         permissionDenied: permissionDenied,
@@ -271,20 +330,13 @@ class EmergencyDispatchService {
       );
     }
 
-    // Exactly one Firestore recording attempt per dispatch invocation.
-    // Whenever the event request exists, the emergency event (and its case)
-    // exists or is queued, so the local trip lock engages immediately without
-    // waiting for the Firestore snapshot listener.
-    if (emergencyEventRequest != null) {
-      await _emergencyLockService.addLocalLockCaseId(eventId);
-      await OfflineSyncService().enqueueEmergencyEvent(emergencyEventRequest);
-    }
     if (emergencyEventRequest == null) {
       return ManualSosDispatchResult._(
         sentList: sentList,
         permissionDenied: permissionDenied,
         eventId: eventId,
         recordingStatus: ManualSosRecordingStatus.preparationFailed,
+        triggerSource: effectiveSource,
         latitude: lat,
         longitude: lng,
         accuracy: acc,
@@ -296,6 +348,54 @@ class EmergencyDispatchService {
       );
     }
 
+    // Without a verified authenticated Student UID, never write an unattributed
+    // local emergency lock or unattributed offline queue item (which would be
+    // quarantined on drain). Report recording failure cleanly.
+    if (studentUid == null) {
+      final effectiveAuthError =
+          authError ??
+          StateError(
+            'Authentication is unavailable for emergency event recording.',
+          );
+      debugPrint(
+        '[EmergencyDispatchService] Skipping Firestore recording, local lock, '
+        'and offline queue for $eventId: no verified studentUid '
+        '(${effectiveAuthError.runtimeType}).',
+      );
+      return ManualSosDispatchResult._(
+        sentList: sentList,
+        permissionDenied: permissionDenied,
+        eventId: eventId,
+        recordingStatus: ManualSosRecordingStatus.recordingFailed,
+        triggerSource: effectiveSource,
+        latitude: lat,
+        longitude: lng,
+        accuracy: acc,
+        locationError: locError,
+        locationCapturedAt: locationCapturedAt,
+        isLastKnown: isLastKnown,
+        recordingError: effectiveAuthError,
+        recordingStacktrace: authStacktrace,
+      );
+    }
+
+    // Exactly one Firestore recording attempt per dispatch invocation.
+    // Whenever the event request exists and the Student UID is verified, the
+    // emergency event (and its case) exists or is queued, so the local trip
+    // lock engages immediately without waiting for the Firestore snapshot listener.
+    await _emergencyLockService.markEmergencyRecordingInFlight(
+      eventId,
+      studentUid: studentUid,
+    );
+    await _emergencyLockService.addLocalLockCaseId(
+      eventId,
+      studentUid: studentUid,
+    );
+    await OfflineSyncService().enqueueEmergencyEvent(
+      emergencyEventRequest,
+      studentUid: studentUid,
+    );
+
     EmergencyEventReceipt? receipt;
     Object? recordingError;
     StackTrace? recordingStacktrace;
@@ -306,10 +406,31 @@ class EmergencyDispatchService {
       if (outcome.isRecorded) {
         receipt = outcome.receipt;
         final lockCaseId = receipt?.caseId ?? eventId;
-        await _storage.saveActiveEmergencyCaseId(lockCaseId);
-        await _emergencyLockService.addLocalLockCaseId(lockCaseId);
+        if (lockCaseId != eventId) {
+          await _emergencyLockService.clearEmergencyRecordingInFlight(
+            eventId,
+            studentUid: studentUid,
+          );
+          await _emergencyLockService.markEmergencyRecordingInFlight(
+            lockCaseId,
+            studentUid: studentUid,
+          );
+        }
+        await _storage.saveActiveEmergencyCaseId(lockCaseId, studentUid: studentUid);
+        await _emergencyLockService.addLocalLockCaseId(lockCaseId, studentUid: studentUid);
         await OfflineSyncService().removeEmergencyQueueItem(eventId);
       } else {
+        await _emergencyLockService.clearEmergencyRecordingInFlight(
+          eventId,
+          studentUid: studentUid,
+        );
+        if (isPermanentEmergencyRecordingError(outcome.error)) {
+          await OfflineSyncService().removeEmergencyQueueItem(eventId);
+          await _emergencyLockService.removeLocalLockCaseId(
+            eventId,
+            studentUid: studentUid,
+          );
+        }
         recordingError = outcome.error;
         recordingStacktrace = outcome.stackTrace;
         debugPrint(
@@ -318,6 +439,17 @@ class EmergencyDispatchService {
         );
       }
     } catch (e, st) {
+      await _emergencyLockService.clearEmergencyRecordingInFlight(
+        eventId,
+        studentUid: studentUid,
+      );
+      if (isPermanentEmergencyRecordingError(e)) {
+        await OfflineSyncService().removeEmergencyQueueItem(eventId);
+        await _emergencyLockService.removeLocalLockCaseId(
+          eventId,
+          studentUid: studentUid,
+        );
+      }
       recordingError = e;
       recordingStacktrace = st;
       debugPrint(
@@ -334,6 +466,7 @@ class EmergencyDispatchService {
       recordingStatus: recorded
           ? ManualSosRecordingStatus.recorded
           : ManualSosRecordingStatus.recordingFailed,
+      triggerSource: effectiveSource,
       latitude: lat,
       longitude: lng,
       accuracy: acc,

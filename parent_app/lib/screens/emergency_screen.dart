@@ -156,11 +156,23 @@ class EmergencyScreen extends StatelessWidget {
         ? casesSnapshot!.items
         : const <ParentEmergencyCaseRecord>[];
     final matchedEventKeys = <(String, String)>{
-      for (final c in cases) (c.studentUid, c.eventId),
+      for (final c in cases) ...[
+        (c.studentUid, c.eventId),
+        (c.studentUid, c.caseId),
+        if (c.lastEventId != null) (c.studentUid, c.lastEventId!),
+      ],
+    };
+    final matchedCaseKeys = <(String, String)>{
+      for (final c in cases) (c.studentUid, c.caseId),
     };
     final unmatchedEvents = (eventsSnapshot?.isLoaded ?? false)
         ? eventsSnapshot!.items
-              .where((e) => !matchedEventKeys.contains((e.userId, e.id)))
+              .where(
+                (e) =>
+                    !matchedEventKeys.contains((e.userId, e.id)) &&
+                    !(e.caseId != null &&
+                        matchedCaseKeys.contains((e.userId, e.caseId!))),
+              )
               .toList(growable: false)
         : const <StudentEmergencyRecord>[];
 

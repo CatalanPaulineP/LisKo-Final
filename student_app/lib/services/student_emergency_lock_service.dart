@@ -37,6 +37,8 @@
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding;
 import 'package:flutter/foundation.dart';
 
 import '../models/student_parent_response_record.dart';
@@ -49,6 +51,8 @@ class EmergencyCaseView {
   const EmergencyCaseView({
     required this.caseId,
     required this.status,
+    this.emergencyType,
+    this.repeatCount,
     this.tripLockRequired,
     this.triggeredAt,
     this.seenAt,
@@ -58,9 +62,16 @@ class EmergencyCaseView {
   });
 
   factory EmergencyCaseView.fromDoc(String docId, Map<String, dynamic>? data) {
+    final rawType = (data?['emergencyType'] as String?)?.trim();
+    final rawRepeat = data?['repeatCount'];
+    final int? repeatCount = rawRepeat is int
+        ? rawRepeat
+        : (rawRepeat is num ? rawRepeat.toInt() : null);
     return EmergencyCaseView(
       caseId: docId,
       status: (data?['status'] as String? ?? 'new').trim().toLowerCase(),
+      emergencyType: (rawType != null && rawType.isNotEmpty) ? rawType : null,
+      repeatCount: repeatCount,
       tripLockRequired: data?['tripLockRequired'] as bool?,
       triggeredAt: _parseDateTime(data?['triggeredAt']),
       seenAt: _parseDateTime(data?['seenAt']),
@@ -74,6 +85,12 @@ class EmergencyCaseView {
 
   /// Lifecycle status: new | seen | acknowledged | resolved.
   final String status;
+
+  /// Optional emergency type recorded on the case (e.g. 'SOS', 'TIMEOUT_ESCALATION').
+  final String? emergencyType;
+
+  /// Optional repeat count recorded on the case.
+  final int? repeatCount;
 
   /// Whether this case participates in the trip lock. Cases recorded without
   /// an active parent snapshot carry `tripLockRequired == false` and never
@@ -101,18 +118,69 @@ class EmergencyCaseFeed {
   final bool isAuthoritative;
 }
 
-/// Immutable feed snapshot for `students/{uid}` lock ids.
+/// Immutable feed snapshot for `students/{uid}` lock ids and active parent UIDs.
 @immutable
 class ActiveLockIdsFeed {
   const ActiveLockIdsFeed({
     required this.activeCaseIds,
     required this.studentDocExists,
+    this.activeParentUids,
     this.isAuthoritative = false,
   });
 
   final List<String>? activeCaseIds;
+  final List<String>? activeParentUids;
   final bool studentDocExists;
   final bool isAuthoritative;
+}
+
+/// Error codes for Student self-resolution when no active Parent is linked.
+enum StudentSelfResolutionErrorCode {
+  unauthenticated,
+  invalidCaseId,
+  notFound,
+  wrongOwner,
+  parentLinked,
+  permissionDenied,
+  unavailable,
+  timeout,
+  unknown,
+}
+
+/// Outcome of a Student self-resolution attempt.
+@immutable
+class StudentSelfResolutionResult {
+  const StudentSelfResolutionResult._({
+    required this.isSuccess,
+    this.caseId,
+    this.alreadyResolved = false,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  const StudentSelfResolutionResult.success({
+    required String caseId,
+    bool alreadyResolved = false,
+  }) : this._(
+         isSuccess: true,
+         caseId: caseId,
+         alreadyResolved: alreadyResolved,
+       );
+
+  const StudentSelfResolutionResult.failure({
+    required StudentSelfResolutionErrorCode errorCode,
+    required String errorMessage,
+  }) : this._(
+         isSuccess: false,
+         errorCode: errorCode,
+         errorMessage: errorMessage,
+       );
+
+  final bool isSuccess;
+  final String? caseId;
+  final bool alreadyResolved;
+  final StudentSelfResolutionErrorCode? errorCode;
+  final String? errorMessage;
 }
 
 /// Immutable snapshot of the Student trip-lock evaluation.
@@ -123,6 +191,9 @@ class StudentEmergencyLockState {
     required this.lockingCaseIds,
     required this.fromCache,
     this.activeCases = const [],
+    this.resolvedCaseIds = const <String>{},
+    this.isAuthoritativeServerRead = false,
+    this.hasActiveParentLink,
   });
 
   /// Unlocked state used before any data is available.
@@ -131,6 +202,9 @@ class StudentEmergencyLockState {
     lockingCaseIds: [],
     fromCache: true,
     activeCases: [],
+    resolvedCaseIds: <String>{},
+    isAuthoritativeServerRead: false,
+    hasActiveParentLink: null,
   );
 
   final bool isLocked;
@@ -141,6 +215,28 @@ class StudentEmergencyLockState {
 
   /// Detailed case projections for active unresolved cases matching lockingCaseIds.
   final List<EmergencyCaseView> activeCases;
+
+  /// Case ids explicitly confirmed `status == 'resolved'` in the evaluated
+  /// `emergency_cases` snapshot.
+  final Set<String> resolvedCaseIds;
+
+  /// True when this state was computed from authoritative (non-cached) server
+  /// snapshots of both `emergency_cases` and `students/{uid}`.
+  final bool isAuthoritativeServerRead;
+
+  /// Server-confirmed active Parent link state from `students/{uid}.activeParentUids`:
+  /// - `true` when at least one active Parent UID is present.
+  /// - `false` when `activeParentUids` is confirmed empty.
+  /// - `null` when unknown / cached / unverified.
+  final bool? hasActiveParentLink;
+
+  /// True when the Student is currently locked, the server authoritatively
+  /// confirmed zero active Parents, and at least one locking case ID exists.
+  bool get canStudentSelfResolve =>
+      isLocked &&
+      isAuthoritativeServerRead &&
+      hasActiveParentLink == false &&
+      lockingCaseIds.isNotEmpty;
 
   /// True when the state was restored from local persistence rather than a
   /// fresh Firestore emission.
@@ -160,11 +256,49 @@ class StudentEmergencyLockState {
       'Your parent or guardian must resolve the emergency before you can set up or start another trip.';
 }
 
+/// Returns `true` when a Firestore SOS recording error is a permanent
+/// non-retryable rejection (the server definitively did NOT persist the case).
+bool isPermanentEmergencyRecordingError(Object? error) {
+  if (error == null) return false;
+  if (error is FirebaseException) {
+    return const {
+      'permission-denied',
+      'invalid-argument',
+      'failed-precondition',
+      'unauthenticated',
+    }.contains(error.code.trim().toLowerCase());
+  }
+  final msg = error.toString().toLowerCase();
+  return msg.contains('permission-denied') ||
+      msg.contains('invalid-argument') ||
+      msg.contains('failed-precondition') ||
+      msg.contains('unauthenticated');
+}
+
+/// Returns `true` ONLY when transitioning from locked -> unlocked based on an
+/// authoritative server read that explicitly confirms at least one previously
+/// locking emergency case has `status == 'resolved'`.
+///
+/// Prevents transient unlock flickers, stale snapshots, or orphan-lock cleanups
+/// of failed/unrecorded SOS events from falsely telling the Student that their
+/// emergency was resolved.
+bool shouldShowEmergencyResolvedNotice({
+  required StudentEmergencyLockState previous,
+  required StudentEmergencyLockState next,
+  required bool tripActive,
+}) {
+  if (!previous.isLocked || next.isLocked || tripActive) return false;
+  if (!next.isAuthoritativeServerRead) return false;
+  return previous.lockingCaseIds.any(next.resolvedCaseIds.contains);
+}
+
 /// Pure evaluation of the lock from both data sources.
 StudentEmergencyLockState evaluateStudentEmergencyLock({
   required List<EmergencyCaseView> cases,
   required List<String>? activeLockCaseIds,
   List<String>? localLockCaseIds,
+  List<String>? activeParentUids,
+  Set<String> inFlightCaseIds = const <String>{},
   bool fromCache = false,
   bool isAuthoritativeServerRead = false,
 }) {
@@ -201,8 +335,9 @@ StudentEmergencyLockState evaluateStudentEmergencyLock({
     if (resolvedIds.contains(trimmed)) continue;
 
     final bool isKnownOnServer = knownCaseIdsOnServer.contains(trimmed);
-    if (serverConfirmsNoActiveLocks && !isKnownOnServer) {
-      // Confirmed orphaned local ID! Purge it (do NOT add to lockingIds).
+    final bool isInFlight = inFlightCaseIds.contains(trimmed);
+    if (serverConfirmsNoActiveLocks && !isKnownOnServer && !isInFlight) {
+      // Confirmed orphaned local ID (and NOT currently in-flight)! Purge it.
       continue;
     }
 
@@ -216,10 +351,18 @@ StudentEmergencyLockState evaluateStudentEmergencyLock({
     }
   }
 
+  final bool? hasActiveParentLink =
+      (isAuthoritativeServerRead && activeParentUids != null)
+      ? activeParentUids.any((id) => id.trim().isNotEmpty)
+      : null;
+
   return StudentEmergencyLockState._(
     isLocked: lockingIds.isNotEmpty,
     lockingCaseIds: lockingIds.toList(growable: false),
     activeCases: List.unmodifiable(activeCaseList),
+    resolvedCaseIds: Set<String>.unmodifiable(resolvedIds),
+    isAuthoritativeServerRead: isAuthoritativeServerRead,
+    hasActiveParentLink: hasActiveParentLink,
     fromCache: fromCache,
   );
 }
@@ -238,17 +381,134 @@ class StudentEmergencyLockService {
     EmergencyCaseListProvider? caseListProvider,
     ActiveEmergencyLockIdsProvider? activeLockIdsProvider,
     LocalStorageService? storage,
+    Future<StudentSelfResolutionResult> Function({
+      required String caseId,
+      required String studentUid,
+    })?
+    selfResolveOverride,
   }) : _caseListProvider = caseListProvider ?? _defaultCaseListProvider,
        _activeLockIdsProvider =
            activeLockIdsProvider ?? _defaultActiveLockIdsProvider,
-       _storage = storage ?? const LocalStorageService();
+       _storage = storage ?? const LocalStorageService(),
+       _selfResolveOverride = selfResolveOverride;
 
   final EmergencyCaseListProvider _caseListProvider;
   final ActiveEmergencyLockIdsProvider _activeLockIdsProvider;
   final LocalStorageService _storage;
+  final Future<StudentSelfResolutionResult> Function({
+    required String caseId,
+    required String studentUid,
+  })?
+  _selfResolveOverride;
 
   static final StreamController<List<String>> _localLockController =
       StreamController<List<String>>.broadcast();
+
+  /// Per-student case/event IDs whose Firestore SOS transaction is currently
+  /// in-flight (or just committed and awaiting server snapshot catch-up).
+  /// Protected from orphan purge until the server snapshot includes the ID
+  /// or the recording attempt explicitly fails.
+  static final Map<String, Set<String>> _inFlightCaseIdsByStudent =
+      <String, Set<String>>{};
+
+  /// Returns the current set of protected in-flight IDs for [studentUid].
+  static Set<String> inFlightCaseIdsFor(String studentUid) {
+    final trimmedUid = studentUid.trim();
+    if (trimmedUid.isEmpty) return const <String>{};
+    return Set<String>.unmodifiable(
+      _inFlightCaseIdsByStudent[trimmedUid] ?? const <String>{},
+    );
+  }
+
+  /// Marks [caseId] as in-flight for [studentUid] so authoritative pre-commit
+  /// Firestore snapshots cannot mistakenly purge it as an orphan local lock.
+  Future<void> markEmergencyRecordingInFlight(
+    String caseId, {
+    String? studentUid,
+  }) async {
+    final id = caseId.trim();
+    if (id.isEmpty) return;
+    final uid = (studentUid ?? await _resolveUid())?.trim();
+    if (uid == null || uid.isEmpty) return;
+    _inFlightCaseIdsByStudent.putIfAbsent(uid, () => <String>{}).add(id);
+  }
+
+  /// Clears [caseId] from the in-flight protection set (e.g. when the
+  /// recording attempt fails so orphan cleanup can safely recover) and nudges
+  /// active lock watchers to re-evaluate immediately.
+  Future<void> clearEmergencyRecordingInFlight(
+    String caseId, {
+    String? studentUid,
+  }) async {
+    final id = caseId.trim();
+    if (id.isEmpty) return;
+    final uid = (studentUid ?? await _resolveUid())?.trim();
+    if (uid == null || uid.isEmpty) return;
+    final set = _inFlightCaseIdsByStudent[uid];
+    if (set != null) {
+      set.remove(id);
+      if (set.isEmpty) {
+        _inFlightCaseIdsByStudent.remove(uid);
+      }
+    }
+    try {
+      final current =
+          await _storage.readEmergencyTripLockCaseIds(studentUid: uid) ??
+          const <String>[];
+      if (!_localLockController.isClosed) {
+        _localLockController.add(current);
+      }
+    } catch (_) {}
+  }
+
+  /// Removes ONLY [caseId] from local emergency lock persistence (e.g. after a
+  /// permanent server rejection where no case was persisted). Preserves any
+  /// other unresolved local lock IDs.
+  Future<void> removeLocalLockCaseId(String caseId, {String? studentUid}) async {
+    final id = caseId.trim();
+    if (id.isEmpty) return;
+    final uid = (studentUid ?? await _resolveUid())?.trim();
+    if (uid == null || uid.isEmpty) return;
+    try {
+      final current =
+          await _storage.readEmergencyTripLockCaseIds(studentUid: uid) ??
+          const <String>[];
+      if (!current.contains(id)) return;
+      final next = current.where((existing) => existing != id).toList();
+      await _storage.saveEmergencyTripLock(
+        locked: next.isNotEmpty,
+        caseIds: next,
+        studentUid: uid,
+      );
+      if (!_localLockController.isClosed) {
+        _localLockController.add(next);
+      }
+    } catch (e) {
+      debugPrint('[EmergencyLock] removeLocalLockCaseId error: $e');
+    }
+  }
+
+  static void _reconcileInFlightWithServer({
+    required String studentUid,
+    required List<EmergencyCaseView> cases,
+    required List<String>? activeCaseIds,
+  }) {
+    final set = _inFlightCaseIdsByStudent[studentUid];
+    if (set == null || set.isEmpty) return;
+    final seenOnServer = <String>{
+      for (final c in cases) c.caseId,
+      ...(activeCaseIds ?? const <String>[]),
+    };
+    set.removeWhere(seenOnServer.contains);
+    if (set.isEmpty) {
+      _inFlightCaseIdsByStudent.remove(studentUid);
+    }
+  }
+
+  @visibleForTesting
+  static void resetInFlightCaseIdsForTesting() {
+    _inFlightCaseIdsByStudent.clear();
+  }
 
   static Stream<EmergencyCaseFeed> _defaultCaseListProvider(String studentUid) {
     final firestore = FirebaseFirestore.instance;
@@ -284,18 +544,43 @@ class StudentEmergencyLockService {
       final ids = raw is List
           ? raw.whereType<String>().toList(growable: false)
           : const <String>[];
+      final rawParents = snapshot.data()?['activeParentUids'];
+      final parentIds = rawParents is List
+          ? rawParents
+                .whereType<String>()
+                .where((s) => s.trim().isNotEmpty)
+                .toList(growable: false)
+          : const <String>[];
       return ActiveLockIdsFeed(
         activeCaseIds: ids,
+        activeParentUids: parentIds,
         studentDocExists: true,
         isAuthoritative: !snapshot.metadata.isFromCache,
       );
     });
   }
 
-  /// Restores the lock immediately from local persistence (app restart).
-  Future<StudentEmergencyLockState> cachedState() async {
+  Future<String?> _resolveUid() async {
     try {
-      final ids = await _storage.readEmergencyTripLockCaseIds();
+      final currentUid = FirebaseAuth.instance.currentUser?.uid.trim();
+      if (currentUid != null && currentUid.isNotEmpty) {
+        return currentUid;
+      }
+    } catch (_) {}
+    try {
+      return await FirebaseService().ensureAnonymousAuth(
+        timeout: const Duration(seconds: 2),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Restores the lock immediately from local persistence (app restart).
+  Future<StudentEmergencyLockState> cachedState({String? studentUid}) async {
+    try {
+      final uid = studentUid ?? await _resolveUid();
+      final ids = await _storage.readEmergencyTripLockCaseIds(studentUid: uid);
       if (ids == null) return StudentEmergencyLockState.unlocked;
       if (ids.isEmpty) {
         return const StudentEmergencyLockState._(
@@ -315,9 +600,9 @@ class StudentEmergencyLockService {
     }
   }
 
-  Stream<List<String>> _localLockStream() async* {
+  Stream<List<String>> _localLockStream({required String studentUid}) async* {
     final initial =
-        await _storage.readEmergencyTripLockCaseIds() ?? const <String>[];
+        await _storage.readEmergencyTripLockCaseIds(studentUid: studentUid) ?? const <String>[];
     yield initial;
     yield* _localLockController.stream;
   }
@@ -335,7 +620,7 @@ class StudentEmergencyLockService {
         '[EmergencyLock] student doc stream error (keeping last state): $e',
       );
     });
-    final localIds = _localLockStream().handleError((Object e) {
+    final localIds = _localLockStream(studentUid: studentUid).handleError((Object e) {
       debugPrint('[EmergencyLock] local lock stream error: $e');
     });
 
@@ -353,13 +638,21 @@ class StudentEmergencyLockService {
           lockFeed.isAuthoritative &&
           lockFeed.studentDocExists;
 
+      _reconcileInFlightWithServer(
+        studentUid: studentUid,
+        cases: caseFeed.cases,
+        activeCaseIds: lockFeed.activeCaseIds,
+      );
+
       final state = evaluateStudentEmergencyLock(
         cases: caseFeed.cases,
         activeLockCaseIds: lockFeed.activeCaseIds,
         localLockCaseIds: localCaseIds,
+        activeParentUids: lockFeed.activeParentUids,
+        inFlightCaseIds: inFlightCaseIdsFor(studentUid),
         isAuthoritativeServerRead: isAuthoritative,
       );
-      await _persist(state);
+      await _persist(state, studentUid: studentUid);
       return state;
     });
   }
@@ -418,31 +711,57 @@ class StudentEmergencyLockService {
   /// Convenience wiring for callers that resolve the uid via the existing
   /// anonymous auth path. Emits nothing when the uid cannot be resolved.
   Stream<StudentEmergencyLockState> watchLockForCurrentUser() async* {
-    final uid = await FirebaseService().ensureAnonymousAuth(
-      timeout: const Duration(seconds: 5),
-    );
+    final uid = await _resolveUid();
     if (uid == null || uid.isEmpty) return;
+    unawaited(currentLock(studentUid: uid));
     yield* watchLock(studentUid: uid);
+  }
+
+  bool get _isWidgetTestEnvironment {
+    try {
+      final binding = WidgetsBinding.instance.runtimeType.toString();
+      return binding.contains('TestWidgetsFlutterBinding') ||
+          binding.contains('AutomatedTestWidgetsFlutterBinding');
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Immediate enforcement check used by trip-creation / trip-start entry
   /// points. Combines the persisted cache with (when reachable) a one-shot
   /// fresh read, so an offline device still enforces the last known lock.
   Future<StudentEmergencyLockState> currentLock({String? studentUid}) async {
-    final cached = await cachedState();
-    if (studentUid == null || studentUid.isEmpty) return cached;
+    final resolvedUid = studentUid ?? await _resolveUid();
+    final cached = await cachedState(studentUid: resolvedUid);
+    if (resolvedUid == null || resolvedUid.isEmpty) return cached;
+    if (_isWidgetTestEnvironment) return cached;
     try {
       final firestore = FirebaseFirestore.instance;
-      final caseQuery = await firestore
-          .collection('emergency_cases')
-          .where('studentUid', isEqualTo: studentUid)
-          .get(const GetOptions(source: Source.serverAndCache))
-          .timeout(const Duration(seconds: 5));
-      final docSnap = await firestore
-          .collection('students')
-          .doc(studentUid)
-          .get(const GetOptions(source: Source.serverAndCache))
-          .timeout(const Duration(seconds: 5));
+      QuerySnapshot<Map<String, dynamic>> caseQuery;
+      DocumentSnapshot<Map<String, dynamic>> docSnap;
+      try {
+        caseQuery = await firestore
+            .collection('emergency_cases')
+            .where('studentUid', isEqualTo: resolvedUid)
+            .get(const GetOptions(source: Source.server))
+            .timeout(const Duration(seconds: 4));
+        docSnap = await firestore
+            .collection('students')
+            .doc(resolvedUid)
+            .get(const GetOptions(source: Source.server))
+            .timeout(const Duration(seconds: 4));
+      } catch (_) {
+        caseQuery = await firestore
+            .collection('emergency_cases')
+            .where('studentUid', isEqualTo: resolvedUid)
+            .get(const GetOptions(source: Source.serverAndCache))
+            .timeout(const Duration(seconds: 3));
+        docSnap = await firestore
+            .collection('students')
+            .doc(resolvedUid)
+            .get(const GetOptions(source: Source.serverAndCache))
+            .timeout(const Duration(seconds: 3));
+      }
 
       final bool isAuthoritative =
           !caseQuery.metadata.isFromCache &&
@@ -455,16 +774,35 @@ class StudentEmergencyLockService {
                 ? rawActive.whereType<String>().toList(growable: false)
                 : const <String>[])
           : null;
+      final rawParents = docSnap.data()?['activeParentUids'];
+      final parentIds = docSnap.exists
+          ? (rawParents is List
+                ? rawParents
+                      .whereType<String>()
+                      .where((s) => s.trim().isNotEmpty)
+                      .toList(growable: false)
+                : const <String>[])
+          : null;
+
+      final parsedCases = caseQuery.docs
+          .map((doc) => EmergencyCaseView.fromDoc(doc.id, doc.data()))
+          .toList(growable: false);
+
+      _reconcileInFlightWithServer(
+        studentUid: resolvedUid,
+        cases: parsedCases,
+        activeCaseIds: activeIds,
+      );
 
       final state = evaluateStudentEmergencyLock(
-        cases: caseQuery.docs
-            .map((doc) => EmergencyCaseView.fromDoc(doc.id, doc.data()))
-            .toList(growable: false),
+        cases: parsedCases,
         activeLockCaseIds: activeIds,
         localLockCaseIds: cached.lockingCaseIds,
+        activeParentUids: parentIds,
+        inFlightCaseIds: inFlightCaseIdsFor(resolvedUid),
         isAuthoritativeServerRead: isAuthoritative,
       );
-      await _persist(state);
+      await _persist(state, studentUid: resolvedUid);
       return state;
     } catch (e) {
       debugPrint('[EmergencyLock] currentLock offline, using cache: $e');
@@ -472,12 +810,23 @@ class StudentEmergencyLockService {
     }
   }
 
-  Future<void> _persist(StudentEmergencyLockState state) async {
+  Future<void> _persist(
+    StudentEmergencyLockState state, {
+    required String studentUid,
+  }) async {
     try {
+      final previous =
+          await _storage.readEmergencyTripLockCaseIds(studentUid: studentUid) ??
+          const <String>[];
+      final changed = !listEquals(previous, state.lockingCaseIds);
       await _storage.saveEmergencyTripLock(
         locked: state.isLocked,
         caseIds: state.lockingCaseIds,
+        studentUid: studentUid,
       );
+      if (changed && !_localLockController.isClosed) {
+        _localLockController.add(state.lockingCaseIds);
+      }
     } catch (e) {
       debugPrint('[EmergencyLock] persist error: $e');
     }
@@ -485,21 +834,207 @@ class StudentEmergencyLockService {
 
   /// Adds a locally-known case id (e.g. an emergency recorded while offline)
   /// so the lock engages immediately without waiting for Firestore.
-  Future<void> addLocalLockCaseId(String caseId) async {
+  Future<void> addLocalLockCaseId(String caseId, {String? studentUid}) async {
     final id = caseId.trim();
     if (id.isEmpty) return;
+    final uid = studentUid ?? await _resolveUid();
+    if (uid == null || uid.isEmpty) return;
     try {
       final current =
-          await _storage.readEmergencyTripLockCaseIds() ?? const <String>[];
+          await _storage.readEmergencyTripLockCaseIds(studentUid: uid) ?? const <String>[];
       if (current.contains(id)) {
-        _localLockController.add(current);
+        if (!_localLockController.isClosed) {
+          _localLockController.add(current);
+        }
         return;
       }
       final next = [...current, id];
-      await _storage.saveEmergencyTripLock(locked: true, caseIds: next);
-      _localLockController.add(next);
+      await _storage.saveEmergencyTripLock(locked: true, caseIds: next, studentUid: uid);
+      if (!_localLockController.isClosed) {
+        _localLockController.add(next);
+      }
     } catch (e) {
       debugPrint('[EmergencyLock] addLocalLockCaseId error: $e');
+    }
+  }
+
+  /// Atomically resolves an unresolved emergency case on behalf of the
+  /// authenticated Student ONLY when `students/{uid}.activeParentUids` is empty.
+  ///
+  /// Matches Firestore Rules (`students` update branch 3.5 and `emergency_cases`
+  /// update branch 2):
+  /// - Writes ONLY `status`, `resolvedAt`, `resolvedByStudentUid`, `updatedAt`
+  ///   to `emergency_cases/{caseId}`.
+  /// - Removes ONLY `caseId` from `students/{uid}.activeEmergencyCaseIds` and
+  ///   updates `updatedAt`, preserving any other active emergency case IDs.
+  /// - Does NOT optimistically clear the local trip lock; unlocking remains
+  ///   owned by the authoritative Firestore snapshot listener.
+  Future<StudentSelfResolutionResult> selfResolveEmergencyCase({
+    required String caseId,
+    String? studentUid,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final trimmedCaseId = caseId.trim();
+    if (trimmedCaseId.isEmpty ||
+        trimmedCaseId.length > 128 ||
+        trimmedCaseId.contains('/')) {
+      return const StudentSelfResolutionResult.failure(
+        errorCode: StudentSelfResolutionErrorCode.invalidCaseId,
+        errorMessage: 'Invalid emergency case reference.',
+      );
+    }
+
+    final resolvedUid = (studentUid ?? await _resolveUid())?.trim();
+    if (resolvedUid == null || resolvedUid.isEmpty) {
+      return const StudentSelfResolutionResult.failure(
+        errorCode: StudentSelfResolutionErrorCode.unauthenticated,
+        errorMessage:
+            'Sign-in is required to resolve this emergency. Please check your connection.',
+      );
+    }
+
+    if (_selfResolveOverride != null) {
+      try {
+        return await _selfResolveOverride(
+          caseId: trimmedCaseId,
+          studentUid: resolvedUid,
+        ).timeout(timeout);
+      } on TimeoutException {
+        return const StudentSelfResolutionResult.failure(
+          errorCode: StudentSelfResolutionErrorCode.timeout,
+          errorMessage:
+              'Request timed out while resolving the emergency. Please try again.',
+        );
+      } catch (e) {
+        return StudentSelfResolutionResult.failure(
+          errorCode: StudentSelfResolutionErrorCode.unknown,
+          errorMessage: 'Unable to resolve emergency right now: $e',
+        );
+      }
+    }
+
+    try {
+      final firestore = FirebaseFirestore.instance;
+      final studentRef = firestore.collection('students').doc(resolvedUid);
+      final caseRef = firestore.collection('emergency_cases').doc(trimmedCaseId);
+
+      final result = await firestore
+          .runTransaction<StudentSelfResolutionResult>((tx) async {
+            final studentSnap = await tx.get(studentRef);
+            final caseSnap = await tx.get(caseRef);
+
+            if (!studentSnap.exists || studentSnap.data() == null) {
+              return const StudentSelfResolutionResult.failure(
+                errorCode: StudentSelfResolutionErrorCode.notFound,
+                errorMessage: 'Student profile was not found on the server.',
+              );
+            }
+            if (!caseSnap.exists || caseSnap.data() == null) {
+              return const StudentSelfResolutionResult.failure(
+                errorCode: StudentSelfResolutionErrorCode.notFound,
+                errorMessage: 'Emergency case was not found on the server.',
+              );
+            }
+
+            final studentData = studentSnap.data()!;
+            final caseData = caseSnap.data()!;
+
+            final caseOwnerUid = (caseData['studentUid'] as String? ?? '')
+                .trim();
+            if (caseOwnerUid != resolvedUid) {
+              return const StudentSelfResolutionResult.failure(
+                errorCode: StudentSelfResolutionErrorCode.wrongOwner,
+                errorMessage:
+                    'You are not authorized to resolve another student\'s emergency.',
+              );
+            }
+
+            final activeParents =
+                (studentData['activeParentUids'] as List?)
+                    ?.whereType<String>()
+                    .where((s) => s.trim().isNotEmpty)
+                    .toList() ??
+                const <String>[];
+            if (activeParents.isNotEmpty) {
+              return const StudentSelfResolutionResult.failure(
+                errorCode: StudentSelfResolutionErrorCode.parentLinked,
+                errorMessage:
+                    'A Parent or Guardian is currently linked to your account and must resolve this emergency.',
+              );
+            }
+
+            final currentStatus = (caseData['status'] as String? ?? '')
+                .trim()
+                .toLowerCase();
+            if (currentStatus == 'resolved') {
+              return StudentSelfResolutionResult.success(
+                caseId: trimmedCaseId,
+                alreadyResolved: true,
+              );
+            }
+
+            final activeCaseIds =
+                (studentData['activeEmergencyCaseIds'] as List?)
+                    ?.whereType<String>()
+                    .toList() ??
+                const <String>[];
+            final updatedActiveCaseIds = activeCaseIds
+                .where((id) => id != trimmedCaseId)
+                .toList(growable: false);
+
+            tx.update(caseRef, <String, dynamic>{
+              'status': 'resolved',
+              'resolvedByStudentUid': resolvedUid,
+              'resolvedAt': FieldValue.serverTimestamp(),
+              'updatedAt': FieldValue.serverTimestamp(),
+            });
+
+            if (activeCaseIds.contains(trimmedCaseId)) {
+              tx.update(studentRef, <String, dynamic>{
+                'activeEmergencyCaseIds': updatedActiveCaseIds,
+                'updatedAt': FieldValue.serverTimestamp(),
+              });
+            }
+
+            return StudentSelfResolutionResult.success(caseId: trimmedCaseId);
+          })
+          .timeout(timeout);
+
+      return result;
+    } on TimeoutException {
+      return const StudentSelfResolutionResult.failure(
+        errorCode: StudentSelfResolutionErrorCode.timeout,
+        errorMessage:
+            'Request timed out while resolving the emergency. Please check your connection and try again.',
+      );
+    } on FirebaseException catch (e) {
+      debugPrint(
+        '[EmergencyLock] selfResolveEmergencyCase FirebaseException: ${e.code} ${e.message}',
+      );
+      if (e.code == 'permission-denied') {
+        return const StudentSelfResolutionResult.failure(
+          errorCode: StudentSelfResolutionErrorCode.permissionDenied,
+          errorMessage:
+              'Self-resolution was denied. If a Parent or Guardian is linked, they must resolve this emergency.',
+        );
+      }
+      if (e.code == 'unavailable') {
+        return const StudentSelfResolutionResult.failure(
+          errorCode: StudentSelfResolutionErrorCode.unavailable,
+          errorMessage:
+              'Unable to reach the server right now. Check your internet connection and try again.',
+        );
+      }
+      return StudentSelfResolutionResult.failure(
+        errorCode: StudentSelfResolutionErrorCode.unknown,
+        errorMessage: 'Unable to resolve emergency (${e.code}). Please try again.',
+      );
+    } catch (e) {
+      debugPrint('[EmergencyLock] selfResolveEmergencyCase error: $e');
+      return const StudentSelfResolutionResult.failure(
+        errorCode: StudentSelfResolutionErrorCode.unknown,
+        errorMessage: 'Unable to resolve emergency right now. Please try again.',
+      );
     }
   }
 

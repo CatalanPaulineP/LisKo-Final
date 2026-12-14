@@ -5,7 +5,7 @@ import path from "path";
 import { computePairId, generateAttemptId } from "../../src/utils/crypto";
 import { COLLECTIONS } from "../../src/config";
 import { Timestamp } from "firebase-admin/firestore";
-import { AccountLinkDocument } from "../../src/types";
+import { AccountLinkDocument, ParentRelationship } from "../../src/types";
 
 export const PROJECT_ID = "lisko-25162";
 export const AUTH_EMULATOR_HOST = "127.0.0.1:9099";
@@ -214,7 +214,7 @@ export async function seedPendingLink(
   studentUid: string,
   parentUid: string,
   parentFullName = "Elena Reyes",
-  parentRelationship = "Parent"
+  parentRelationship: ParentRelationship = "Parent"
 ): Promise<{ pairId: string; attemptId: string }> {
   const pairId = computePairId(studentUid, parentUid);
   const attemptId = generateAttemptId();
@@ -232,6 +232,10 @@ export async function seedPendingLink(
     updatedAt: now,
     parentFullName,
     parentRelationship,
+    approvedAt: null,
+    rejectedAt: null,
+    unlinkedAt: null,
+    unlinkedByUid: null,
   };
 
   await db.collection(COLLECTIONS.ACCOUNT_LINKS).doc(pairId).set(docData);

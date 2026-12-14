@@ -239,13 +239,13 @@ describe("E. Emergency Promotion & Push Pipeline Integration Tests", () => {
 
   test("6. recordEmergencyEvent handles repeated SOS by updating existing unresolved case and incrementing repeatCount", async () => {
     const student2 = await createSyntheticUser("student_emg_repeat");
-    const genRes = await callCallableFunction<CreateLinkingCodeResponse>(
+    const genRes = await callCallableFunction<Record<string, any>>(
       "createLinkingCode",
       {},
       student2.idToken
     );
     if (!genRes.ok) return;
-    const redeemRes = await callCallableFunction<RedeemLinkingCodeResponse>(
+    const redeemRes = await callCallableFunction<Record<string, any>>(
       "redeemLinkingCode",
       { code: genRes.data.code },
       linkedParent.idToken

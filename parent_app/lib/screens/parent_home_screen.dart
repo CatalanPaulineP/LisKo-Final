@@ -331,16 +331,15 @@ class _ParentHomeScreenState extends State<ParentHomeScreen>
   }
 
   /// Matches an immutable `emergency_events` record to its authoritative
-  /// `emergency_cases` document using the backend-stored `eventId` field.
-  /// Never assumes `event.id == caseId` and never fabricates a case ID.
+  /// `emergency_cases` document using the backend-stored `caseId` / `eventId`
+  /// association scoped strictly to the same Student UID.
   ParentEmergencyCaseRecord? _findMatchingCaseForEvent(
     StudentEmergencyRecord event,
   ) {
     final casesSnapshot = _emergencyCasesSnapshot;
     if (casesSnapshot == null || !casesSnapshot.isLoaded) return null;
     for (final caseRecord in casesSnapshot.items) {
-      if (caseRecord.studentUid == event.userId &&
-          (caseRecord.eventId == event.id || caseRecord.caseId == event.id)) {
+      if (_eventMatchesCase(event, caseRecord)) {
         return caseRecord;
       }
     }
@@ -665,10 +664,9 @@ class _ParentHomeScreenState extends State<ParentHomeScreen>
       final unknownCount = cases
           .where((c) => c.status == ParentEmergencyCaseStatus.unknown)
           .length;
-      final matchedEventIds = cases.map((c) => c.eventId).toSet();
       final unmatchedLegacyCount = hasLoadedEvents
           ? _emergenciesSnapshot!.items
-                .where((e) => !matchedEventIds.contains(e.id))
+                .where((e) => !_isEventMatchedByAnyCase(e, cases))
                 .length
           : 0;
       if (unresolvedCount > 0 || unmatchedLegacyCount > 0) {
@@ -1130,11 +1128,10 @@ class _HomeDashboardScreen extends StatelessWidget {
       final unknownCases = cases
           .where((c) => c.status == ParentEmergencyCaseStatus.unknown)
           .toList();
-      final matchedEventIds = cases.map((c) => c.eventId).toSet();
       final unmatchedLegacyEvents =
           hasMatchingEvents && eventsSnap.isLoaded
               ? eventsSnap.items
-                    .where((e) => !matchedEventIds.contains(e.id))
+                    .where((e) => !_isEventMatchedByAnyCase(e, cases))
                     .toList()
               : const <StudentEmergencyRecord>[];
 
@@ -1378,6 +1375,35 @@ class _HomeDashboardScreen extends StatelessWidget {
       ],
     ];
   }
+}
+
+bool _eventMatchesCase(
+  StudentEmergencyRecord event,
+  ParentEmergencyCaseRecord caseRecord,
+) {
+  if (caseRecord.studentUid != event.userId) return false;
+  if (caseRecord.eventId == event.id || caseRecord.caseId == event.id) {
+    return true;
+  }
+  final eventCaseId = event.caseId;
+  if (eventCaseId != null && eventCaseId == caseRecord.caseId) {
+    return true;
+  }
+  final lastEventId = caseRecord.lastEventId;
+  if (lastEventId != null && lastEventId == event.id) {
+    return true;
+  }
+  return false;
+}
+
+bool _isEventMatchedByAnyCase(
+  StudentEmergencyRecord event,
+  List<ParentEmergencyCaseRecord> cases,
+) {
+  for (final c in cases) {
+    if (_eventMatchesCase(event, c)) return true;
+  }
+  return false;
 }
 
 bool _isUnresolvedKnownCase(ParentEmergencyCaseRecord caseRecord) {

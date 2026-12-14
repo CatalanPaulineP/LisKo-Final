@@ -145,6 +145,7 @@ class EmergencyEventReceipt {
     required this.snapshotPolicyVersion,
     required this.recordedAt,
     required this.recordingOutcome,
+    this.status,
     this.repeatCount = 1,
     this.isRepeated = false,
   });
@@ -161,6 +162,7 @@ class EmergencyEventReceipt {
     final eventId = receipt['eventId'] as String? ?? request.eventId;
     final caseId = receipt['caseId'] as String? ?? request.eventId;
     final studentUid = receipt['studentUid'] as String? ?? expectedStudentUid;
+    final status = receipt['status'] as String?;
     final tripLockRequired = receipt['tripLockRequired'] is bool
         ? receipt['tripLockRequired'] as bool
         : true;
@@ -186,6 +188,7 @@ class EmergencyEventReceipt {
       snapshotPolicyVersion: 1,
       recordedAt: recordedAt,
       recordingOutcome: outcome,
+      status: status,
       repeatCount: repeatCount,
       isRepeated: isRepeated,
     );
@@ -198,6 +201,7 @@ class EmergencyEventReceipt {
   final int snapshotPolicyVersion;
   final int recordedAt;
   final String recordingOutcome;
+  final String? status;
   final int repeatCount;
   final bool isRepeated;
 }
@@ -968,6 +972,31 @@ class FirebaseService {
     return _tripsController!.stream;
   }
 
+  /// Returns a stream of emergency cases for the authenticated student,
+  /// ordered by creation timestamp descending for the Emergency History view.
+  Stream<List<Map<String, dynamic>>> getStudentEmergencyCasesStream() {
+    final firestore = _firestore ?? FirebaseFirestore.instance;
+    return Stream.fromFuture(ensureAnonymousAuth()).asyncExpand((uid) {
+      if (uid == null || uid.isEmpty) {
+        return Stream.value(<Map<String, dynamic>>[]);
+      }
+      return firestore
+          .collection('emergency_cases')
+          .where('studentUid', isEqualTo: uid)
+          .orderBy('createdAt', descending: true)
+          .snapshots()
+          .map((snapshot) {
+        return snapshot.docs.map((doc) {
+          final data = doc.data();
+          return <String, dynamic>{
+            'caseId': doc.id,
+            ...data,
+          };
+        }).toList();
+      });
+    });
+  }
+
   /// Creates or updates a trip in Firebase with bounded auth and caller waits.
   ///
   /// When offline, Firestore `.set()` remains queued in local persistence and
@@ -1136,16 +1165,50 @@ class FirebaseService {
       Future<void> performWrite() async {
         final docRef = targetFirestore.collection('trips').doc(tripId);
         if (enqueueSync) {
-          // Direct UI write: use standard SetOptions(merge: true). Writes to
-          // Firestore L2 cache immediately (< 1 ms) and syncs in background.
-          await docRef.set(data, SetOptions(merge: true));
+          // Direct UI write: check if document exists to separate create vs update
+          final snap = await docRef.get();
+          if (snap.exists && snap.data() != null) {
+            final snapData = snap.data()!;
+            final existingStatus =
+                (snapData['status'] as String? ?? '').trim().toLowerCase();
+            const terminalStatuses = {
+              'arrived',
+              'cancelled',
+              'completed',
+              'expired',
+            };
+            final requestedStatus = status.trim().toLowerCase();
+            if (terminalStatuses.contains(existingStatus) &&
+                !terminalStatuses.contains(requestedStatus)) {
+              developer.log(
+                'FirebaseService: Write blocked overwriting terminal status ($existingStatus) with $status for trip $tripId.',
+              );
+              return;
+            }
+            final updateData = <String, dynamic>{
+              'estimatedTravelMinutes': safeMinutes,
+              'status': status,
+              'updatedAt': FieldValue.serverTimestamp(),
+              if (expectedArrivalAt != null)
+                'expectedArrivalAt': Timestamp.fromDate(expectedArrivalAt),
+              if (completedAt != null)
+                'completedAt': Timestamp.fromDate(completedAt),
+              if (startLat != null) 'startLocationLat': startLat,
+              if (startLng != null) 'startLocationLng': startLng,
+              if (wasExtended != null) 'wasExtended': wasExtended,
+            };
+            await docRef.update(updateData);
+          } else {
+            await docRef.set(data, SetOptions(merge: true));
+          }
         } else {
           // Background queue drain write: use runTransaction to check terminal status
           await targetFirestore.runTransaction((transaction) async {
             final snapshot = await transaction.get(docRef);
-            if (snapshot.exists) {
+            if (snapshot.exists && snapshot.data() != null) {
+              final snapData = snapshot.data()!;
               final existingStatus =
-                  (snapshot.data()?['status'] as String? ?? '')
+                  (snapData['status'] as String? ?? '')
                       .trim()
                       .toLowerCase();
               const terminalStatuses = {
@@ -1162,8 +1225,22 @@ class FirebaseService {
                 );
                 return;
               }
+              final updateData = <String, dynamic>{
+                'estimatedTravelMinutes': safeMinutes,
+                'status': status,
+                'updatedAt': FieldValue.serverTimestamp(),
+                if (expectedArrivalAt != null)
+                  'expectedArrivalAt': Timestamp.fromDate(expectedArrivalAt),
+                if (completedAt != null)
+                  'completedAt': Timestamp.fromDate(completedAt),
+                if (startLat != null) 'startLocationLat': startLat,
+                if (startLng != null) 'startLocationLng': startLng,
+                if (wasExtended != null) 'wasExtended': wasExtended,
+              };
+              transaction.update(docRef, updateData);
+            } else {
+              transaction.set(docRef, data, SetOptions(merge: true));
             }
-            transaction.set(docRef, data, SetOptions(merge: true));
           });
         }
       }
@@ -1295,7 +1372,7 @@ class FirebaseService {
   /// only after validating the server response.
   Future<EmergencyEventRecordingOutcome> recordEmergencyEvent(
     EmergencyEventRequest request, {
-    Duration authTimeout = const Duration(seconds: 2),
+    Duration authTimeout = const Duration(seconds: 8),
     Duration callTimeout = const Duration(seconds: 10),
     @visibleForTesting bool? isTestEnvironmentOverride,
     @visibleForTesting
@@ -1359,54 +1436,228 @@ class FirebaseService {
           ).timeout(callTimeout);
         } else {
           final firestore = _firestore ?? FirebaseFirestore.instance;
-          final batch = firestore.batch();
-          final eventRef = firestore
-              .collection('emergency_events')
-              .doc(request.eventId);
-          final caseRef = firestore
-              .collection('emergency_cases')
-              .doc(request.eventId);
-          final studentRef = firestore.collection('students').doc(uid);
 
-          batch.set(eventRef, <String, dynamic>{
-            'userId': uid,
-            'tripId': request.tripId,
-            'emergencyType': request.emergencyType,
-            'triggeredAt': FieldValue.serverTimestamp(),
-            'status': 'active',
-            if (request.latitude != null) 'latitude': request.latitude,
-            if (request.longitude != null) 'longitude': request.longitude,
-          });
-          batch.set(caseRef, <String, dynamic>{
-            'eventId': request.eventId,
-            'studentUid': uid,
-            'tripId': request.tripId,
-            'emergencyType': request.emergencyType,
-            'triggeredAt': FieldValue.serverTimestamp(),
-            'status': 'new',
-            'createdAt': FieldValue.serverTimestamp(),
-            'updatedAt': FieldValue.serverTimestamp(),
-            if (request.latitude != null) 'latitude': request.latitude,
-            if (request.longitude != null) 'longitude': request.longitude,
-          });
-          batch.set(studentRef, <String, dynamic>{
-            'activeEmergencyCaseIds': FieldValue.arrayUnion(<String>[
-              request.eventId,
-            ]),
-            'updatedAt': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true));
-          debugPrint(
-            '[FirebaseService] recordEmergencyEvent committing WriteBatch for ${request.eventId}',
-          );
-          await batch.commit().timeout(callTimeout);
-          debugPrint(
-            '[FirebaseService] recordEmergencyEvent WriteBatch committed: ${request.eventId}',
-          );
-          responseData = <String, dynamic>{
-            'eventId': request.eventId,
-            'caseId': request.eventId,
-            'status': 'new',
-          };
+          // Ensure `students/{uid}` exists before the atomic SOS transaction.
+          // Firestore Rules require `activeEmergencyCaseIds.size() == 0` when
+          // creating a new student document (`allow create`), whereas appending
+          // a case ID uses `allow update` (branch 2). Initializing an empty
+          // student profile first preserves strict security Rules and ensures
+          // the subsequent SOS transaction is fully atomic with zero partial
+          // emergency writes.
+          final preStudentRef = firestore.collection('students').doc(uid);
+          final preStudentSnap = await preStudentRef.get().timeout(callTimeout);
+          if (!preStudentSnap.exists) {
+            const storage = LocalStorageService();
+            final cachedName = await storage.readCachedStudentFullName();
+            final validName =
+                (cachedName != null && cachedName.trim().length >= 2)
+                ? cachedName.trim()
+                : 'Student User';
+            await preStudentRef.set(<String, dynamic>{
+              'studentUid': uid,
+              'fullName': validName,
+              'campus': 'PUP Santa Maria',
+              'activeParentUids': <String>[],
+              'activeEmergencyCaseIds': <String>[],
+              'createdAt': FieldValue.serverTimestamp(),
+              'updatedAt': FieldValue.serverTimestamp(),
+            }).timeout(callTimeout);
+          }
+
+          final Map<String, dynamic> resultData = await firestore.runTransaction<Map<String, dynamic>>((tx) async {
+            final eventRef = firestore
+                .collection('emergency_events')
+                .doc(request.eventId);
+            final eventSnap = await tx.get(eventRef);
+
+            final eventCaseRef = firestore
+                .collection('emergency_cases')
+                .doc(request.eventId);
+            final eventCaseSnap = await tx.get(eventCaseRef);
+
+            final studentRef = firestore.collection('students').doc(uid);
+            final studentSnap = await tx.get(studentRef);
+
+            String? activeUnresolvedCaseId;
+            DocumentReference<Map<String, dynamic>>? activeUnresolvedCaseRef;
+            DocumentSnapshot<Map<String, dynamic>>? activeUnresolvedCaseSnap;
+
+            final List<String> staleCaseIds = [];
+            if (studentSnap.exists && studentSnap.data() != null) {
+              final data = studentSnap.data()!;
+              final activeCaseIds = data['activeEmergencyCaseIds'];
+              if (activeCaseIds is List && activeCaseIds.isNotEmpty) {
+                for (final caseId in activeCaseIds.whereType<String>()) {
+                  final caseRef = (caseId == request.eventId)
+                      ? eventCaseRef
+                      : firestore.collection('emergency_cases').doc(caseId);
+                  final caseSnap = (caseId == request.eventId)
+                      ? eventCaseSnap
+                      : await tx.get(caseRef);
+
+                  if (caseSnap.exists && caseSnap.data() != null) {
+                    final caseData = caseSnap.data()!;
+                    final caseStatus = caseData['status'] as String?;
+                    final caseStudentUid = caseData['studentUid'] as String?;
+                    final caseTripId = caseData['tripId'] as String?;
+                    final caseEmergencyType = caseData['emergencyType'] as String?;
+
+                    if (caseStatus != 'resolved') {
+                      if (caseStudentUid == uid &&
+                          caseTripId == request.tripId &&
+                          caseEmergencyType == request.emergencyType) {
+                        activeUnresolvedCaseId = caseId;
+                        activeUnresolvedCaseRef = caseRef;
+                        activeUnresolvedCaseSnap = caseSnap;
+                        break;
+                      }
+                    }
+                  } else {
+                    staleCaseIds.add(caseId);
+                  }
+                }
+              }
+            }
+
+            // Pre-read associated case snapshot if eventSnap already exists with a different caseId
+            final String? preExistingCaseId = eventSnap.exists
+                ? (eventSnap.data()?['caseId'] as String?)
+                : null;
+            final DocumentSnapshot<Map<String, dynamic>>? preExistingCaseSnap =
+                (preExistingCaseId != null && preExistingCaseId != request.eventId)
+                    ? await tx.get(firestore.collection('emergency_cases').doc(preExistingCaseId))
+                    : null;
+
+            // IDEMPOTENCY GUARD: If event was already recorded (e.g. offline queue retry)
+            if (eventSnap.exists) {
+              final String targetCaseId = preExistingCaseId ??
+                  activeUnresolvedCaseId ??
+                  request.eventId;
+              final DocumentSnapshot<Map<String, dynamic>>? targetCaseSnap =
+                  (targetCaseId == request.eventId)
+                      ? eventCaseSnap
+                      : (preExistingCaseSnap ?? activeUnresolvedCaseSnap);
+
+              final String targetStatus =
+                  (targetCaseSnap != null && targetCaseSnap.exists && targetCaseSnap.data() != null)
+                      ? ((targetCaseSnap.data()!['status'] as String?) ?? 'resolved')
+                      : 'resolved';
+
+              return <String, dynamic>{
+                'eventId': request.eventId,
+                'caseId': targetCaseId,
+                'status': targetStatus,
+              };
+            }
+
+            final String resolvedCaseId = activeUnresolvedCaseId ?? request.eventId;
+
+            // WRITE PHASE (Strictly after ALL transaction reads above)
+
+            // Always record the raw trigger event in emergency_events/{eventId} with caseId association
+            tx.set(eventRef, <String, dynamic>{
+              'userId': uid,
+              'tripId': request.tripId,
+              'emergencyType': request.emergencyType,
+              'triggeredAt': FieldValue.serverTimestamp(),
+              'status': 'active',
+              'caseId': resolvedCaseId,
+              if (request.latitude != null) 'latitude': request.latitude,
+              if (request.longitude != null) 'longitude': request.longitude,
+            });
+
+            final String finalCaseId;
+            final String finalStatus;
+
+            if (activeUnresolvedCaseId != null && activeUnresolvedCaseSnap != null && activeUnresolvedCaseRef != null) {
+              // REUSE EXISTING UNRESOLVED CASE: Update location, repeatCount, lastRepeatedAt & lastEventId
+              finalCaseId = activeUnresolvedCaseId;
+              finalStatus = (activeUnresolvedCaseSnap.data()!['status'] as String?) ?? 'new';
+              final currentCount = activeUnresolvedCaseSnap.data()!['repeatCount'] is int
+                  ? activeUnresolvedCaseSnap.data()!['repeatCount'] as int
+                  : 1;
+
+              tx.update(activeUnresolvedCaseRef, <String, dynamic>{
+                'updatedAt': FieldValue.serverTimestamp(),
+                'lastRepeatedAt': FieldValue.serverTimestamp(),
+                'repeatCount': currentCount + 1,
+                'lastEventId': request.eventId,
+                if (request.latitude != null) 'latitude': request.latitude,
+                if (request.longitude != null) 'longitude': request.longitude,
+              });
+
+              // Do NOT write `activeParentUids` or strip `activeEmergencyCaseIds`
+              // on repeat SOS: `students` update rules strictly forbid adding a
+              // missing `activeParentUids` field or removing unresolved IDs.
+              tx.set(studentRef, <String, dynamic>{
+                'updatedAt': FieldValue.serverTimestamp(),
+              }, SetOptions(merge: true));
+            } else {
+              // FIRST SOS / NEW CASE AFTER RESOLUTION: Create new case doc
+              finalCaseId = request.eventId;
+              finalStatus = 'new';
+
+              final caseRef = firestore
+                  .collection('emergency_cases')
+                  .doc(finalCaseId);
+
+              tx.set(caseRef, <String, dynamic>{
+                'eventId': request.eventId,
+                'caseId': finalCaseId,
+                'studentUid': uid,
+                'tripId': request.tripId,
+                'emergencyType': request.emergencyType,
+                'triggeredAt': FieldValue.serverTimestamp(),
+                'status': 'new',
+                'createdAt': FieldValue.serverTimestamp(),
+                'updatedAt': FieldValue.serverTimestamp(),
+                'repeatCount': 1,
+                'lastEventId': request.eventId,
+                if (request.latitude != null) 'latitude': request.latitude,
+                if (request.longitude != null) 'longitude': request.longitude,
+              });
+
+              final currentList = (studentSnap.data()?['activeEmergencyCaseIds'] as List?)?.whereType<String>().toList() ?? <String>[];
+              final updatedList = List<String>.from(currentList);
+              if (!updatedList.contains(finalCaseId)) {
+                updatedList.add(finalCaseId);
+              }
+
+              if (studentSnap.exists) {
+                // Only write `activeEmergencyCaseIds` and `updatedAt` so
+                // `diff(resource.data).affectedKeys()` strictly satisfies
+                // `hasOnly(['activeEmergencyCaseIds', 'updatedAt'])` even when
+                // an unlinked Student doc does not yet have `activeParentUids`.
+                tx.set(studentRef, <String, dynamic>{
+                  'activeEmergencyCaseIds': updatedList,
+                  'updatedAt': FieldValue.serverTimestamp(),
+                }, SetOptions(merge: true));
+              } else {
+                const storage = LocalStorageService();
+                final cachedName = await storage.readCachedStudentFullName();
+                final validName = (cachedName != null && cachedName.trim().length >= 2)
+                    ? cachedName.trim()
+                    : 'Student User';
+                tx.set(studentRef, <String, dynamic>{
+                  'studentUid': uid,
+                  'fullName': validName,
+                  'campus': 'PUP Santa Maria',
+                  'activeParentUids': <String>[],
+                  'activeEmergencyCaseIds': updatedList,
+                  'createdAt': FieldValue.serverTimestamp(),
+                  'updatedAt': FieldValue.serverTimestamp(),
+                });
+              }
+            }
+
+            return <String, dynamic>{
+              'eventId': request.eventId,
+              'caseId': finalCaseId,
+              'status': finalStatus,
+            };
+          }).timeout(callTimeout);
+
+          responseData = resultData;
         }
       }
 

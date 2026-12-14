@@ -259,8 +259,17 @@ class LocalStorageService {
   static const _completionFeedbackKey = 'show_trip_completed_feedback';
   static const _emergencyActiveKey = 'user_emergency_active';
   static const _protectContactsEnabledKey = 'protect_contacts_enabled';
-  static const _emergencyTripLockKey = 'student_emergency_trip_lock_v1';
-  static const _emergencyTripLockIdsKey = 'student_emergency_trip_lock_ids_v1';
+  static String? _emergencyTripLockKey(String? studentUid) {
+    final uid = studentUid?.trim();
+    if (uid == null || uid.isEmpty) return null;
+    return 'student_emergency_trip_lock_${uid}_v1';
+  }
+
+  static String? _emergencyTripLockIdsKey(String? studentUid) {
+    final uid = studentUid?.trim();
+    if (uid == null || uid.isEmpty) return null;
+    return 'student_emergency_trip_lock_ids_${uid}_v1';
+  }
 
   /// Saves the Student emergency trip lock state for restart restoration.
   ///
@@ -269,31 +278,40 @@ class LocalStorageService {
   Future<void> saveEmergencyTripLock({
     required bool locked,
     required List<String> caseIds,
+    String? studentUid,
   }) async {
+    final key = _emergencyTripLockKey(studentUid);
+    final idsKey = _emergencyTripLockIdsKey(studentUid);
+    if (key == null || idsKey == null) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
-      await prefs.setBool(_emergencyTripLockKey, locked);
+      await prefs.setBool(key, locked);
       final ids = caseIds
           .map((id) => id.trim())
           .where((id) => id.isNotEmpty)
           .toList(growable: false);
-      await prefs.setString(_emergencyTripLockIdsKey, ids.join('\n'));
+      await prefs.setString(idsKey, ids.join('\n'));
     } catch (_) {}
   }
 
   /// Reads the persisted emergency trip lock case ids.
   ///
-  /// Returns `null` when no lock state has ever been persisted,
+  /// Returns `null` when no lock state has ever been persisted or studentUid is missing,
   /// an empty list when persisted as unlocked, and the locking ids otherwise.
-  Future<List<String>?> readEmergencyTripLockCaseIds() async {
+  Future<List<String>?> readEmergencyTripLockCaseIds({
+    String? studentUid,
+  }) async {
+    final key = _emergencyTripLockKey(studentUid);
+    final idsKey = _emergencyTripLockIdsKey(studentUid);
+    if (key == null || idsKey == null) return null;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
-      if (!prefs.containsKey(_emergencyTripLockKey)) return null;
-      final locked = prefs.getBool(_emergencyTripLockKey) ?? false;
+      if (!prefs.containsKey(key)) return null;
+      final locked = prefs.getBool(key) ?? false;
       if (!locked) return const [];
-      final raw = prefs.getString(_emergencyTripLockIdsKey) ?? '';
+      final raw = prefs.getString(idsKey) ?? '';
       final ids = raw
           .split('\n')
           .map((id) => id.trim())
@@ -305,14 +323,22 @@ class LocalStorageService {
     }
   }
 
-  static const _activeEmergencyCaseIdKey = 'active_emergency_case_id_v1';
+  static String? _activeEmergencyCaseIdKey(String? studentUid) {
+    final uid = studentUid?.trim();
+    if (uid == null || uid.isEmpty) return null;
+    return 'active_emergency_case_id_${uid}_v1';
+  }
 
   /// Reads the active unresolved emergency case ID for local incident continuity.
-  Future<String?> readActiveEmergencyCaseId() async {
+  Future<String?> readActiveEmergencyCaseId({
+    String? studentUid,
+  }) async {
+    final key = _activeEmergencyCaseIdKey(studentUid);
+    if (key == null) return null;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
-      final id = prefs.getString(_activeEmergencyCaseIdKey)?.trim();
+      final id = prefs.getString(key)?.trim();
       return (id != null && id.isNotEmpty) ? id : null;
     } catch (_) {
       return null;
@@ -320,15 +346,20 @@ class LocalStorageService {
   }
 
   /// Saves or clears the active unresolved emergency case ID.
-  Future<void> saveActiveEmergencyCaseId(String? caseId) async {
+  Future<void> saveActiveEmergencyCaseId(
+    String? caseId, {
+    String? studentUid,
+  }) async {
+    final key = _activeEmergencyCaseIdKey(studentUid);
+    if (key == null) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
       final trimmed = caseId?.trim();
       if (trimmed != null && trimmed.isNotEmpty) {
-        await prefs.setString(_activeEmergencyCaseIdKey, trimmed);
+        await prefs.setString(key, trimmed);
       } else {
-        await prefs.remove(_activeEmergencyCaseIdKey);
+        await prefs.remove(key);
       }
     } catch (_) {}
   }
@@ -422,9 +453,6 @@ class LocalStorageService {
 
   /// Key identifying whether the user has successfully finished initial onboarding.
   static const _setupCompletedKey = 'setup_completed';
-
-  /// Key storing the JSON-encoded list of trusted emergency contacts.
-  static const _trustedContactsKey = 'trusted_contacts_json';
 
   /// Keys storing the saved Home geofence perimeter coordinates.
   static const _homeLatKey = 'home_latitude';
@@ -633,22 +661,38 @@ class LocalStorageService {
     }
   }
 
-  /// Reads the saved trusted contacts list from local storage.
+  String? _scopedContactsKey(String? studentUid) {
+    final explicit = studentUid?.trim();
+    if (explicit == null || explicit.isEmpty) {
+      return null;
+    }
+    return 'trusted_contacts_${explicit}_v1';
+  }
+
+  /// Reads the saved trusted contacts list from local storage, strictly scoped
+  /// by an explicit authenticated [studentUid] so a newly registered account
+  /// never inherits another account's contacts or any legacy unscoped key.
   ///
-  /// **Data Deserialization & Recovery:**
-  /// Decodes the stored JSON string array into strongly typed [ContactPerson] models.
-  /// If no data has been saved yet (or in case of JSON parse failure), falls back
-  /// to [defaultContacts] so the UI always has guaranteed emergency recipients.
-  Future<List<ContactPerson>> readContacts() async {
+  /// Returns an empty list whenever [studentUid] is missing/empty, no contacts
+  /// have been saved for that UID, or on parse failure — NEVER falls back to
+  /// legacy unscoped storage or hardcoded/dummy recipients.
+  Future<List<ContactPerson>> readContacts({
+    required String? studentUid,
+  }) async {
     try {
+      final key = _scopedContactsKey(studentUid);
+      if (key == null) {
+        return <ContactPerson>[];
+      }
       final preferences = await SharedPreferences.getInstance();
-      final raw = preferences.getString(_trustedContactsKey);
+      final raw = preferences.getString(key);
       if (raw == null || raw.isEmpty) {
-        return List<ContactPerson>.from(defaultContacts);
+        return <ContactPerson>[];
       }
       final decoded = jsonDecode(raw) as List<dynamic>;
       return decoded
           .map((item) => ContactPerson.fromJson(item as Map<String, dynamic>))
+          .where((c) => c.phone.trim().isNotEmpty)
           .toList();
     } catch (e, st) {
       developer.log(
@@ -656,21 +700,29 @@ class LocalStorageService {
         error: e,
         stackTrace: st,
       );
-      return List<ContactPerson>.from(defaultContacts);
+      return <ContactPerson>[];
     }
   }
 
-  /// Persists the updated list of trusted emergency contacts to local storage.
+  /// Persists the updated list of trusted emergency contacts to local storage,
+  /// strictly scoped by an explicit authenticated [studentUid].
   ///
-  /// **Data Serialization:**
-  /// Converts the list of [ContactPerson] instances into a JSON array string
-  /// and writes it to `SharedPreferences`. Used during onboarding contact entry,
-  /// contact editing, contact deletion, and contact importing.
-  Future<bool> saveContacts(List<ContactPerson> contacts) async {
+  /// Returns `false` without writing if [studentUid] is missing or empty.
+  Future<bool> saveContacts(
+    List<ContactPerson> contacts, {
+    required String? studentUid,
+  }) async {
     try {
+      final key = _scopedContactsKey(studentUid);
+      if (key == null) {
+        developer.log(
+          'Refused to write contacts without an explicit authenticated studentUid.',
+        );
+        return false;
+      }
       final preferences = await SharedPreferences.getInstance();
       final encoded = jsonEncode(contacts.map((c) => c.toJson()).toList());
-      return await preferences.setString(_trustedContactsKey, encoded);
+      return await preferences.setString(key, encoded);
     } catch (e, st) {
       developer.log(
         'Failed to write contacts to SharedPreferences',

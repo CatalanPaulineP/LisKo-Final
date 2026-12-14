@@ -286,5 +286,25 @@ void main() {
       expect(writtenTrips, contains('1700000000000'));
     },
   );
+
+  test(
+    'Emulator dispatch suppresses real SMS and FCM (returns SUPPRESSED_EMULATOR)',
+    () async {
+      final position = _position(14.6, 120.98);
+      final location = _grantedLocationService(position);
+      final fb = _firebase(
+        responder: (name, payload) => _validReceipt(payload),
+      );
+
+      final result = await EmergencyDispatchService(
+        firebaseService: fb.service,
+        locationService: location,
+      ).executeManualSosDispatch();
+
+      expect(result.sentList, equals(['SUPPRESSED_EMULATOR']));
+      expect(result.permissionDenied, isFalse);
+      expect(result.isRecorded, isTrue);
+    },
+  );
 }
 

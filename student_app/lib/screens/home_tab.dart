@@ -49,6 +49,9 @@ class HomeDashboardTab extends StatelessWidget {
     this.emergencyLocked = false,
     this.emergencyLockState,
     this.onEmergencyLockedTap,
+    this.canSelfResolve = false,
+    this.isSelfResolving = false,
+    this.onSelfResolve,
     this.tripStaged = false,
     this.stagedDestination = '',
     this.stagedDuration = Duration.zero,
@@ -73,6 +76,15 @@ class HomeDashboardTab extends StatelessWidget {
 
   /// Callback when student taps the emergency lock banner or locked button.
   final VoidCallback? onEmergencyLockedTap;
+
+  /// Whether the Student may self-resolve the active emergency (confirmed no active Parent).
+  final bool canSelfResolve;
+
+  /// Whether a Student self-resolution transaction is currently in progress.
+  final bool isSelfResolving;
+
+  /// Callback triggered when Student taps "I'm Safe — Resolve SOS".
+  final VoidCallback? onSelfResolve;
 
   /// Active tab index for targeted component updates.
   final int selectedTab;
@@ -129,6 +141,9 @@ class HomeDashboardTab extends StatelessWidget {
                   EmergencyLockBanner(
                     onTap: onEmergencyLockedTap,
                     caseRecord: emergencyLockState?.primaryActiveCase,
+                    canSelfResolve: canSelfResolve,
+                    isSelfResolving: isSelfResolving,
+                    onSelfResolve: onSelfResolve,
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -764,12 +779,18 @@ class StudentEmergencyBanner extends StatefulWidget {
     this.caseRecord,
     this.responsesStream,
     this.initialExpanded = false,
+    this.canSelfResolve = false,
+    this.isSelfResolving = false,
+    this.onSelfResolve,
   });
 
   final VoidCallback? onTap;
   final EmergencyCaseView? caseRecord;
   final Stream<List<StudentParentResponseRecord>>? responsesStream;
   final bool initialExpanded;
+  final bool canSelfResolve;
+  final bool isSelfResolving;
+  final VoidCallback? onSelfResolve;
 
   @override
   State<StudentEmergencyBanner> createState() =>
@@ -798,8 +819,11 @@ class _StudentEmergencyBannerState extends State<StudentEmergencyBanner> {
         color: Colors.transparent,
         child: InkWell(
           onTap: () {
-            widget.onTap?.call();
-            setState(() => _isExpanded = !_isExpanded);
+            if (widget.onTap != null) {
+              widget.onTap!();
+            } else {
+              setState(() => _isExpanded = !_isExpanded);
+            }
           },
           borderRadius: BorderRadius.circular(14),
           child: Padding(
@@ -858,7 +882,9 @@ class _StudentEmergencyBannerState extends State<StudentEmergencyBanner> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            summaryText,
+                            widget.canSelfResolve
+                                ? 'No active Parent is connected. Resolve when you are safe.'
+                                : summaryText,
                             style: const TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
@@ -871,9 +897,11 @@ class _StudentEmergencyBannerState extends State<StudentEmergencyBanner> {
                     ),
                     const SizedBox(width: 6),
                     Icon(
-                      _isExpanded
-                          ? Icons.keyboard_arrow_up_rounded
-                          : Icons.keyboard_arrow_down_rounded,
+                      widget.onTap != null
+                          ? Icons.chevron_right_rounded
+                          : (_isExpanded
+                                ? Icons.keyboard_arrow_up_rounded
+                                : Icons.keyboard_arrow_down_rounded),
                       color: AppColors.primary,
                       size: 22,
                     ),
@@ -912,6 +940,48 @@ class _StudentEmergencyBannerState extends State<StudentEmergencyBanner> {
                   ),
                   const SizedBox(height: 8),
                   _buildQuickResponsesSection(caseRecord?.caseId),
+                ],
+                if (widget.canSelfResolve && widget.onSelfResolve != null) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      onPressed: widget.isSelfResolving
+                          ? null
+                          : widget.onSelfResolve,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF16A34A),
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      icon: widget.isSelfResolving
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.verified_user_rounded, size: 18),
+                      label: Text(
+                        widget.isSelfResolving
+                            ? 'Resolving Emergency...'
+                            : "I'm Safe — Resolve SOS",
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
               ],
             ),

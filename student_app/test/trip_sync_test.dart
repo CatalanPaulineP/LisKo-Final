@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_app/services/firebase_service.dart';
 import 'package:flutter_app/services/offline_sync_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,9 +8,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  late Directory tempDir;
+
   group('Student Active Trip Sync & Persistence Tests', () {
-    setUp(() {
+    setUp(() async {
       SharedPreferences.setMockInitialValues({});
+      OfflineSyncService.resetInFlightLocksForTesting();
+      tempDir = await Directory.systemTemp.createTemp('trip_sync_test_');
+      OfflineSyncService.testBaseDirOverride = tempDir;
+      await OfflineSyncService().initialize(customBaseDir: tempDir);
+    });
+
+    tearDown(() async {
+      OfflineSyncService.testBaseDirOverride = null;
+      OfflineSyncService.resetInFlightLocksForTesting();
+      try {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      } catch (_) {}
     });
 
     test('1. Start Trip with a fast successful authentication', () async {
@@ -705,6 +723,48 @@ void main() {
         await Future.wait([d1, d2]);
 
         expect(writeCount, 1);
+      },
+    );
+
+    test(
+      '23. purgePendingTripUpserts removes duplicate active entries for target tripId while preserving unrelated tripIds',
+      () async {
+        final syncService = OfflineSyncService();
+        final startedMs = DateTime(2026, 12, 14, 21, 0).millisecondsSinceEpoch;
+
+        await syncService.enqueueTripUpsert(
+          tripId: 'trip_target_23',
+          studentUid: 'student_23',
+          destination: 'Campus',
+          estimatedTravelMinutes: 30,
+          startedAtMs: startedMs,
+        );
+        await syncService.enqueueTripUpsert(
+          tripId: 'trip_target_23',
+          studentUid: 'student_23',
+          destination: 'Campus',
+          estimatedTravelMinutes: 30,
+          startedAtMs: startedMs,
+        );
+        await syncService.enqueueTripUpsert(
+          tripId: 'trip_unrelated_23',
+          studentUid: 'student_23',
+          destination: 'Home',
+          estimatedTravelMinutes: 45,
+          startedAtMs: startedMs,
+        );
+
+        final purged = await syncService.purgePendingTripUpserts(
+          'trip_target_23',
+        );
+        expect(purged, 2);
+
+        final remaining = await syncService.getPendingQueueItems();
+        expect(remaining.any((i) => i.tripId == 'trip_target_23'), isFalse);
+        expect(
+          remaining.where((i) => i.tripId == 'trip_unrelated_23').length,
+          1,
+        );
       },
     );
   });

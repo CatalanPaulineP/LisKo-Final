@@ -46,24 +46,76 @@ import '../services/emergency_dispatch_service.dart';
 import '../services/student_emergency_lock_service.dart';
 import '../services/sms_alert_service.dart';
 import '../services/permission_service.dart';
+import '../services/student_linking_service.dart';
 import '../services/offline_sync_service.dart';
 import '../widgets/walkthrough_overlay.dart';
 import '../services/location_service.dart';
 import '../widgets/app_icon.dart';
+import '../widgets/parent_connection_required_modal.dart';
 import '../widgets/set_trip_timer_bottom_sheet.dart';
 import 'active_trip_screen.dart';
 import 'contacts_tab.dart';
 import 'home_tab.dart';
+import 'parent_account_screen.dart';
 import 'settings_tab.dart';
+import 'student_emergency_details_screen.dart';
 import 'trips_tab.dart';
 import 'emergency_alert_screen.dart';
 
+/// Builds the user-facing status message and background color for a completed
+/// [ManualSosDispatchResult].
+@visibleForTesting
+({String message, Color backgroundColor}) buildManualSosOutcomeFeedback(
+  ManualSosDispatchResult result,
+) {
+  final sentList = result.sentList;
+  if (!result.isRecorded && sentList.isEmpty) {
+    return (
+      message:
+          'Emergency alert could not be recorded or sent to your trusted contacts. '
+          'Please contact emergency services or trusted people directly.',
+      backgroundColor: AppColors.primary,
+    );
+  }
+  if (!result.isRecorded && sentList.isNotEmpty) {
+    return (
+      message:
+          'Manual SOS SMS request sent to ${sentList.join(", ")}, '
+          'but the emergency alert was NOT saved to Firebase. Check your connection.',
+      backgroundColor: AppColors.primary,
+    );
+  }
+  if (sentList.isEmpty) {
+    return (
+      message:
+          'Emergency alert saved to Firebase, but no trusted contacts were notified via SMS.',
+      backgroundColor: AppColors.body,
+    );
+  }
+  return (
+    message: 'Manual SOS SMS request sent to ${sentList.join(", ")}.',
+    backgroundColor: AppColors.primary,
+  );
+}
+
 /// Main container screen hosting the bottom navigation bar and active trip state.
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, this.initialHomeLat, this.initialHomeLng});
+  const HomeScreen({
+    super.key,
+    this.initialHomeLat,
+    this.initialHomeLng,
+    this.permissionService,
+    this.linkingService,
+    this.emergencyLockService,
+    this.parentLinkingScreenBuilder,
+  });
 
   final double? initialHomeLat;
   final double? initialHomeLng;
+  final PermissionService? permissionService;
+  final StudentLinkingService? linkingService;
+  final StudentEmergencyLockService? emergencyLockService;
+  final WidgetBuilder? parentLinkingScreenBuilder;
 
   @override
   HomeScreenState createState() => HomeScreenState();
@@ -101,10 +153,15 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // Student Emergency Trip Lock: blocks trip creation/start while at least
   // one emergency case is unresolved. Restored from local persistence on
   // restart and kept live via the Firestore lock listener.
-  final StudentEmergencyLockService _emergencyLockService =
-      StudentEmergencyLockService();
+  late final StudentEmergencyLockService _emergencyLockService =
+      widget.emergencyLockService ?? StudentEmergencyLockService();
   StreamSubscription<StudentEmergencyLockState>? _emergencyLockSub;
   StudentEmergencyLockState _emergencyLock = StudentEmergencyLockState.unlocked;
+  final ValueNotifier<StudentEmergencyLockState> _emergencyLockNotifier =
+      ValueNotifier<StudentEmergencyLockState>(
+        StudentEmergencyLockState.unlocked,
+      );
+  bool _isSelfResolvingEmergency = false;
 
   // Walkthrough Target Key Anchors
   final GlobalKey _setUpTripKey = GlobalKey();
@@ -211,6 +268,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final cached = await _emergencyLockService.cachedState();
     if (!mounted) return;
     if (cached.isLocked) {
+      _emergencyLockNotifier.value = cached;
       setState(() => _emergencyLock = cached);
     }
     _emergencyLockSub = _emergencyLockService.watchLockForCurrentUser().listen(
@@ -226,15 +284,27 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _emergencyLock.primaryActiveCase?.acknowledgedAt !=
                 state.primaryActiveCase?.acknowledgedAt ||
             _emergencyLock.primaryActiveCase?.resolvedAt !=
-                state.primaryActiveCase?.resolvedAt;
+                state.primaryActiveCase?.resolvedAt ||
+            _emergencyLock.primaryActiveCase?.emergencyType !=
+                state.primaryActiveCase?.emergencyType;
         final bool lockChanged =
             _emergencyLock.isLocked != state.isLocked ||
-            _emergencyLock.lockingCaseCount != state.lockingCaseCount;
+            _emergencyLock.lockingCaseCount != state.lockingCaseCount ||
+            _emergencyLock.canStudentSelfResolve !=
+                state.canStudentSelfResolve ||
+            _emergencyLock.hasActiveParentLink != state.hasActiveParentLink ||
+            _emergencyLock.isAuthoritativeServerRead !=
+                state.isAuthoritativeServerRead;
 
         if (lockChanged || statusChanged) {
-          final wasLocked = _emergencyLock.isLocked;
+          final previousLock = _emergencyLock;
+          _emergencyLockNotifier.value = state;
           setState(() => _emergencyLock = state);
-          if (wasLocked && !state.isLocked && !tripActive) {
+          if (shouldShowEmergencyResolvedNotice(
+            previous: previousLock,
+            next: state,
+            tripActive: tripActive,
+          )) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 backgroundColor: AppColors.primary,
@@ -253,22 +323,113 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// Student-friendly explanation when a trip is attempted while locked.
-  Future<void> _showEmergencyLockNotice() async {
-    if (!mounted) return;
-    await showDialog<void>(
+  /// Explicit Student self-resolution flow when NO active Parent is linked.
+  ///
+  /// Requires explicit confirmation before invoking the atomic Firestore
+  /// self-resolution transaction. Never unlocks locally on failure; unlocking
+  /// remains owned by the authoritative Firestore listener.
+  Future<void> _promptStudentSelfResolve() async {
+    if (!mounted || _isSelfResolvingEmergency) return;
+    if (!_emergencyLock.canStudentSelfResolve) return;
+
+    final targetCaseId =
+        _emergencyLock.primaryActiveCase?.caseId ??
+        (_emergencyLock.lockingCaseIds.isNotEmpty
+            ? _emergencyLock.lockingCaseIds.first
+            : '');
+    if (targetCaseId.isEmpty) return;
+
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Trip Temporarily Locked'),
-        content: Text(_emergencyLock.studentMessage),
+        title: const Text('Confirm You Are Safe'),
+        content: const Text(
+          'No active Parent or Guardian is currently linked to your account. '
+          'Confirm that you are safe to resolve this emergency and allow new trips.',
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('OK'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF16A34A),
+              foregroundColor: Colors.white,
+            ),
+            child: const Text("Yes, I'm Safe — Resolve"),
           ),
         ],
       ),
     );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isSelfResolvingEmergency = true);
+    try {
+      final result = await _emergencyLockService.selfResolveEmergencyCase(
+        caseId: targetCaseId,
+      );
+      if (!mounted) return;
+      if (!result.isSuccess) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppColors.primary,
+            behavior: SnackBarBehavior.floating,
+            content: Text(
+              result.errorMessage ??
+                  'Unable to resolve emergency right now. Please try again.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isSelfResolvingEmergency = false);
+      }
+    }
+  }
+
+  /// Navigates to the dedicated Emergency Details screen showing the live
+  /// authoritative emergency lock state and (when authorized) self-resolution.
+  Future<void> _openEmergencyDetailsScreen() async {
+    if (!mounted) return;
+    _emergencyLockNotifier.value = _emergencyLock;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => StudentEmergencyDetailsScreen(
+          lockStateListenable: _emergencyLockNotifier,
+          onSelfResolveCase: (caseId) =>
+              _emergencyLockService.selfResolveEmergencyCase(caseId: caseId),
+        ),
+      ),
+    );
+  }
+
+  /// Navigates directly to the existing Parent/Guardian linking screen.
+  void _openParentLinkingScreen() {
+    if (!mounted) return;
+    final builder =
+        widget.parentLinkingScreenBuilder ??
+        (_) => ParentAccountScreen(linkingService: widget.linkingService);
+    Navigator.of(context).push<void>(MaterialPageRoute(builder: builder));
+  }
+
+  /// Shows the floating modal explaining that an active Parent/Guardian
+  /// connection is required for monitored trips, with direct navigation to the
+  /// existing linking flow.
+  Future<void> _showParentConnectionRequiredModal() async {
+    if (!mounted) return;
+    await showParentConnectionRequiredModal(
+      context,
+      onConnectParent: _openParentLinkingScreen,
+    );
+  }
+
+  /// Student-friendly explanation when a trip is attempted while locked.
+  Future<void> _showEmergencyLockNotice() async {
+    await _openEmergencyDetailsScreen();
   }
 
   /// Hydrates the in-memory lock from the persisted cache when the app
@@ -284,6 +445,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (cached.isLocked &&
         (!_emergencyLock.isLocked ||
             cached.lockingCaseCount != _emergencyLock.lockingCaseCount)) {
+      _emergencyLockNotifier.value = cached;
       setState(() => _emergencyLock = cached);
     }
   }
@@ -316,6 +478,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     tripTimer?.cancel();
     _arrivalTimer?.cancel();
     _emergencyLockSub?.cancel();
+    _emergencyLockNotifier.dispose();
     _geofenceService.stopMonitoring();
     OfflineSyncService().stopPeriodicQueueDrain();
     super.dispose();
@@ -665,6 +828,20 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       await _showEmergencyLockNotice();
       return false;
     }
+
+    // Verify Active Parent Connection Requirement at startTrip boundary
+    final linkingService = widget.linkingService ?? StudentLinkingService();
+    final bool hasActiveParent = await linkingService.verifyActiveParentLink();
+    if (_emergencyLock.isLocked) {
+      await _showEmergencyLockNotice();
+      return false;
+    }
+    if (!hasActiveParent) {
+      unawaited(_showParentConnectionRequiredModal());
+      return false;
+    }
+
+    if (!mounted) return false;
     final canStart = await PermissionService().checkTripRequirements(context);
     if (!canStart) return false;
 
@@ -1068,37 +1245,27 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               totalDuration: totalDuration,
               startedAt: tripStartedAt,
               expectedArrivalAt: expectedArrivalAt,
+              triggerSource: tripActive
+                  ? EmergencyTriggerSource.needHelp
+                  : EmergencyTriggerSource.distressSignal,
             );
         await _refreshEmergencyLockFromCache();
-        final sentList = result.sentList;
-        if (mounted) {
-          final statusMessage = sentList.isEmpty
-              ? "Failed to request Manual SOS SMS."
-              : "Manual SOS SMS request sent to ${sentList.join(", ")}.";
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              backgroundColor: sentList.isEmpty
-                  ? AppColors.body
-                  : AppColors.primary,
-              duration: const Duration(seconds: 5),
-              content: Text(statusMessage),
-            ),
-          );
-        }
         if (!result.isRecorded) {
           debugPrint(
             '[MainDashboard] Manual SOS Firestore recording failed '
             '(${result.recordingStatus.name}): ${result.recordingError}',
           );
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'Emergency alert was NOT saved to Firebase. Check your connection.',
-                ),
-              ),
-            );
-          }
+        }
+        if (mounted) {
+          final feedback = buildManualSosOutcomeFeedback(result);
+          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: feedback.backgroundColor,
+              duration: const Duration(seconds: 6),
+              content: Text(feedback.message),
+            ),
+          );
         }
       } else {
         final locResult = await LocationService().acquireEmergencyLocation(
@@ -1113,9 +1280,11 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         List<String> sentList = [];
         bool permissionDenied = (locError == 'Permission Denied');
         try {
+          final studentUid = await FirebaseService().ensureAnonymousAuth();
           debugPrint('Dispatching SMS alert (isManualSos: $isManualSos)...');
           sentList = await _smsAlertService.dispatchEmergencyAlert(
             destination: destination,
+            studentUid: studentUid,
             latitude: lat,
             longitude: lng,
             accuracy: acc,
@@ -1203,24 +1372,50 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             emergencyType: 'TIMEOUT_ESCALATION',
             triggeredAtMs: DateTime.now().millisecondsSinceEpoch,
           );
-          // The emergency event (and its case) exists or is queued: engage
-          // the local trip lock immediately, before the Firestore snapshot
-          // listener catches up.
-          await _emergencyLockService.addLocalLockCaseId(emergencyEventId);
-          await OfflineSyncService().enqueueEmergencyEvent(request);
+          final uid = await firebaseService.ensureAnonymousAuth();
+          await _emergencyLockService.markEmergencyRecordingInFlight(
+            emergencyEventId,
+            studentUid: uid,
+          );
+          await _emergencyLockService.addLocalLockCaseId(emergencyEventId, studentUid: uid);
+          await OfflineSyncService().enqueueEmergencyEvent(request, studentUid: uid);
           await _refreshEmergencyLockFromCache();
           final outcome = await firebaseService.recordEmergencyEvent(request);
           if (outcome.isRecorded) {
             final lockCaseId = outcome.receipt?.caseId ?? emergencyEventId;
+            if (lockCaseId != emergencyEventId) {
+              await _emergencyLockService.clearEmergencyRecordingInFlight(
+                emergencyEventId,
+                studentUid: uid,
+              );
+              await _emergencyLockService.markEmergencyRecordingInFlight(
+                lockCaseId,
+                studentUid: uid,
+              );
+            }
             await const LocalStorageService().saveActiveEmergencyCaseId(
               lockCaseId,
+              studentUid: uid,
             );
-            await _emergencyLockService.addLocalLockCaseId(lockCaseId);
+            await _emergencyLockService.addLocalLockCaseId(lockCaseId, studentUid: uid);
             await OfflineSyncService().removeEmergencyQueueItem(
               emergencyEventId,
             );
             await _refreshEmergencyLockFromCache();
           } else {
+            await _emergencyLockService.clearEmergencyRecordingInFlight(
+              emergencyEventId,
+              studentUid: uid,
+            );
+            if (isPermanentEmergencyRecordingError(outcome.error)) {
+              await OfflineSyncService().removeEmergencyQueueItem(
+                emergencyEventId,
+              );
+              await _emergencyLockService.removeLocalLockCaseId(
+                emergencyEventId,
+                studentUid: uid,
+              );
+            }
             debugPrint(
               '[MainDashboard] Emergency Firestore recording failed: ${outcome.error}',
             );
@@ -1428,11 +1623,13 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     if (safe && destination.isNotEmpty) {
       try {
+        final studentUid = await FirebaseService().ensureAnonymousAuth();
         await _smsAlertService.dispatchPrimaryArrivalSms(
           destination: destination,
+          studentUid: studentUid,
         );
       } catch (e) {
-        debugPrint('Primary safe arrival SMS notice: $e');
+        debugPrint('Primary safe arrival SMS notice (${e.runtimeType}).');
       }
     }
 
@@ -1536,8 +1733,12 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   bool _alertScreenOpen = false;
   bool _sheetOpen = false;
+  bool _verifyingParentForScheduler = false;
 
   bool _isPreparingSos = false;
+
+  @visibleForTesting
+  void triggerEmergencyFlowForTesting() => _triggerEmergencyFlow();
 
   void _triggerEmergencyFlow({bool immediate = false}) async {
     if (_alertScreenOpen || _isPreparingSos) return;
@@ -1549,33 +1750,76 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     bool? executed;
     try {
       if (!mounted) return;
-      final permService = PermissionService();
+      final permService = widget.permissionService ?? PermissionService();
       await permService.checkTripRequirements(context);
 
       // Wait for the user to return if they were sent to OS settings.
-      // A small delay ensures the OS has time to transition the app to a paused state
-      // before we evaluate the while condition.
-      await Future.delayed(const Duration(milliseconds: 500));
-      while (WidgetsBinding.instance.lifecycleState !=
-          AppLifecycleState.resumed) {
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (state != null && state != AppLifecycleState.resumed) {
         await Future.delayed(const Duration(milliseconds: 500));
-      }
-
-      if (!mounted) return;
-
-      // Check location service status before showing emergency countdown
-      final serviceEnabled = await permService.isLocationServiceEnabled();
-      if (serviceEnabled) {
-        // Small pause check if native location dialog appears
-        await Future.delayed(const Duration(milliseconds: 500));
-        while (WidgetsBinding.instance.lifecycleState !=
-            AppLifecycleState.resumed) {
+        while (WidgetsBinding.instance.lifecycleState != null &&
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed) {
           await Future.delayed(const Duration(milliseconds: 500));
         }
       }
 
       if (!mounted) return;
 
+      // Re-check BOTH: Location Permission AND Location Services Enabled
+      final bool hasLocationPermission =
+          await permService.checkLocationPermission();
+      final bool serviceEnabled =
+          await permService.isLocationServiceEnabled();
+
+      if (!hasLocationPermission || !serviceEnabled) {
+        debugPrint(
+          '[MainDashboard] Manual SOS aborted: location permission ($hasLocationPermission) '
+          'or service ($serviceEnabled) disabled.',
+        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                !hasLocationPermission
+                    ? 'Location permission is required for Manual SOS.'
+                    : 'Location Service (GPS) must be turned ON for Manual SOS.',
+                style: GoogleFonts.plusJakartaSans(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              backgroundColor: AppColors.primary,
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+        }
+        return;
+      }
+
+      // Check Active Parent Connection state without blocking Manual SOS:
+      // Unlinked or offline students MUST still be able to trigger SOS
+      // (notifying trusted contacts via SMS and recording/queuing in Firestore).
+      final linkingService = widget.linkingService ?? StudentLinkingService();
+      final ParentLinkVerificationState linkState =
+          await linkingService.checkActiveParentLinkState();
+      String? parentLinkNotice;
+      if (linkState == ParentLinkVerificationState.noActiveParentConfirmed) {
+        parentLinkNotice =
+            'No active Parent is connected. Your emergency alert will be sent to your trusted contacts via SMS.';
+        debugPrint(
+          '[MainDashboard] Manual SOS proceeding without active Parent connection.',
+        );
+      } else if (linkState ==
+          ParentLinkVerificationState.verificationUnavailable) {
+        parentLinkNotice =
+            'Unable to verify Parent connection right now. Proceeding with emergency alert via trusted contacts; cloud sync will retry when online.';
+        debugPrint(
+          '[MainDashboard] Manual SOS proceeding with Parent verification unavailable (offline/server error).',
+        );
+      }
+      if (!mounted) return;
       executed = await Navigator.push<bool>(
         context,
         PageRouteBuilder(
@@ -1584,6 +1828,7 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           pageBuilder: (context, _, __) => EmergencyAlertScreen(
             isManualSos: true,
             immediateExecute: immediate,
+            parentLinkNotice: parentLinkNotice,
             onExecute: () => _escalateEmergencyAlert(isManualSos: true),
             onCancel: () {
               _isPreparingSos = false;
@@ -1622,7 +1867,9 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _openTripScheduler() {
+  void _openTripScheduler() async {
+    if (_sheetOpen || _verifyingParentForScheduler) return;
+
     // Emergency lock: never stage/create a trip while an emergency case is
     // unresolved. This guards every scheduler entry point (Home button, Edit
     // Setup, walkthrough modal trigger).
@@ -1634,8 +1881,31 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _showEmergencyLockNotice();
       return;
     }
+
+    _verifyingParentForScheduler = true;
+    final linkingService = widget.linkingService ?? StudentLinkingService();
+    final bool hasActiveParent;
+    try {
+      hasActiveParent = await linkingService.verifyActiveParentLink();
+    } finally {
+      _verifyingParentForScheduler = false;
+    }
+
+    if (_emergencyLock.isLocked) {
+      debugPrint(
+        '[LisKo-UI] Trip setup blocked by emergency lock after verification.',
+      );
+      if (mounted) _showEmergencyLockNotice();
+      return;
+    }
+
+    if (!hasActiveParent) {
+      await _showParentConnectionRequiredModal();
+      return;
+    }
     if (_sheetOpen) return;
     _sheetOpen = true;
+    if (!mounted) return;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1695,7 +1965,10 @@ class HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         activeTripStartButtonKey: _activeTripStartButtonKey,
                         emergencyLocked: _emergencyLock.isLocked,
                         emergencyLockState: _emergencyLock,
-                        onEmergencyLockedTap: _showEmergencyLockNotice,
+                        onEmergencyLockedTap: _openEmergencyDetailsScreen,
+                        canSelfResolve: _emergencyLock.canStudentSelfResolve,
+                        isSelfResolving: _isSelfResolvingEmergency,
+                        onSelfResolve: _promptStudentSelfResolve,
                         onSetUpTrip: _openTripScheduler,
                         onStartTrip: () =>
                             _startTrip(stagedDestination, stagedDuration),

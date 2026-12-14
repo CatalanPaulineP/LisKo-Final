@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter_app/services/firebase_service.dart';
+import 'package:flutter_app/services/local_storage_service.dart';
 import 'package:flutter_app/services/offline_sync_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -694,6 +695,57 @@ void main() {
         expect(callCount, 1);
         final remaining = await service.getPendingEmergencyItems();
         expect(remaining, isEmpty);
+      },
+    );
+
+    test(
+      '12. Repeated offline queue replay of an event whose case was resolved on server purges queue file and does not restore local lock',
+      () async {
+        const studentUid = 'test_student_resolved_uid';
+        const storage = LocalStorageService();
+
+        final fb = FirebaseService.forTesting(
+          currentUidOverride: () => studentUid,
+          emergencyCallableOverride: (name, payload) async => <String, dynamic>{
+            'eventId': payload['eventId'],
+            'caseId': payload['eventId'],
+            'studentUid': studentUid,
+            'status': 'resolved',
+            'tripLockRequired': true,
+            'snapshotPolicyVersion': 1,
+            'recordedAt': DateTime.now().millisecondsSinceEpoch,
+            'recordingOutcome': 'recorded',
+          },
+        );
+
+        final request = await fb.buildEmergencyEventRequest(
+          eventId: FirebaseService.generateEmergencyEventId(),
+          deviceId: 'local_device',
+          tripId: '1700000000000',
+          latitude: 14.5,
+          longitude: 120.9,
+          emergencyType: 'SOS',
+          triggeredAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+
+        await service.enqueueEmergencyEvent(request, studentUid: studentUid);
+
+        // First queue drain: processes resolved case receipt
+        await service.drainEmergencyQueue(firebaseService: fb);
+
+        final pendingAfterFirstDrain = await service.getPendingEmergencyItems();
+        expect(pendingAfterFirstDrain, isEmpty); // Queue file purged cleanly
+
+        // Second queue drain / restart replay: queue is empty, no re-locking occurs
+        final restartedService = OfflineSyncService();
+        await restartedService.initialize(customBaseDir: tempDir);
+        await restartedService.drainEmergencyQueue(firebaseService: fb);
+
+        final pendingAfterSecondDrain = await restartedService.getPendingEmergencyItems();
+        expect(pendingAfterSecondDrain, isEmpty);
+
+        final localLocks = await storage.readEmergencyTripLockCaseIds(studentUid: studentUid);
+        expect(localLocks ?? const [], isNot(contains(request.eventId)));
       },
     );
   });

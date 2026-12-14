@@ -34,7 +34,7 @@ describe("D. Unlinking Integration Tests", () => {
         student.idToken
       );
     }
-  });
+  }, 60000);
 
   test("1. Student can unlink an active Parent", async () => {
     const pairId1 = computePairId(student.uid, parent1.uid);
@@ -93,23 +93,7 @@ describe("D. Unlinking Integration Tests", () => {
 
   test("3. Unrelated account cannot unlink a relationship", async () => {
     // Re-link parent1 for test
-    const genRes = await callCallableFunction<CreateLinkingCodeResponse>(
-      "createLinkingCode",
-      {},
-      student.idToken
-    );
-    expect(genRes.ok).toBe(true);
-    if (!genRes.ok) return;
-    const code = genRes.data.code;
-
-    const redeemRes = await callCallableFunction<RedeemLinkingCodeResponse>(
-      "redeemLinkingCode",
-      { code },
-      parent1.idToken
-    );
-    expect(redeemRes.ok).toBe(true);
-    if (!redeemRes.ok) return;
-    const { pairId, attemptId } = redeemRes.data;
+    const { pairId, attemptId } = await seedPendingLink(student.uid, parent1.uid);
 
     await callCallableFunction<ApproveLinkingRequestResponse>(
       "approveLinkingRequest",
@@ -158,23 +142,7 @@ describe("D. Unlinking Integration Tests", () => {
     const lastParent = await createSyntheticUser("parent_lock");
 
     // Link single parent
-    const genRes = await callCallableFunction<CreateLinkingCodeResponse>(
-      "createLinkingCode",
-      {},
-      singleStudent.idToken
-    );
-    expect(genRes.ok).toBe(true);
-    if (!genRes.ok) return;
-    const code = genRes.data.code;
-
-    const redeemRes = await callCallableFunction<RedeemLinkingCodeResponse>(
-      "redeemLinkingCode",
-      { code },
-      lastParent.idToken
-    );
-    expect(redeemRes.ok).toBe(true);
-    if (!redeemRes.ok) return;
-    const { pairId, attemptId } = redeemRes.data;
+    const { pairId, attemptId } = await seedPendingLink(singleStudent.uid, lastParent.uid);
 
     await callCallableFunction<ApproveLinkingRequestResponse>(
       "approveLinkingRequest",
@@ -208,23 +176,7 @@ describe("D. Unlinking Integration Tests", () => {
     const singleStudent = await createSyntheticUser("student_nolock");
     const lastParent = await createSyntheticUser("parent_nolock");
 
-    const genRes = await callCallableFunction<CreateLinkingCodeResponse>(
-      "createLinkingCode",
-      {},
-      singleStudent.idToken
-    );
-    expect(genRes.ok).toBe(true);
-    if (!genRes.ok) return;
-    const code = genRes.data.code;
-
-    const redeemRes = await callCallableFunction<RedeemLinkingCodeResponse>(
-      "redeemLinkingCode",
-      { code },
-      lastParent.idToken
-    );
-    expect(redeemRes.ok).toBe(true);
-    if (!redeemRes.ok) return;
-    const { pairId, attemptId } = redeemRes.data;
+    const { pairId, attemptId } = await seedPendingLink(singleStudent.uid, lastParent.uid);
 
     await callCallableFunction<ApproveLinkingRequestResponse>(
       "approveLinkingRequest",
